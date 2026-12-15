@@ -1,4 +1,7 @@
-"""LLMod.ai client built on the OpenAI SDK.
+"""Chat client for any OpenAI-compatible endpoint, built on the OpenAI SDK.
+- The provider is chosen by environment: LLM_BASE_URL, LLM_API_KEY, LLM_MODEL and, when
+  the model name does not reveal its family, LLM_REASONING. The LLMOD_* names these
+  replaced are still read, so an older .env keeps working.
 - Configuration is validated once, up front, so a missing key surfaces as a clear
   error instead of a KeyError deep inside a request.
 - `chat()` uses an explicit timeout and remembers whether the endpoint supports JSON
@@ -6,14 +9,17 @@
 - `parse_json()` never raises: it returns a parsed value or None, using a balanced-brace
   scan rather than a greedy regex.
 
-LLMod fronts litellm. Reasoning models (gpt-5*, o-series) accept only temperature=1 and
-expect `max_completion_tokens` rather than `max_tokens`, so request parameters are built
-per-model instead of assumed.
+Reasoning models (gpt-5*, o-series) accept only temperature=1 and expect
+`max_completion_tokens` rather than `max_tokens`, so request parameters are built per-model
+instead of assumed. On Azure the model name is a deployment name you chose, which need not
+say which family it is; LLM_REASONING settles it there.
 """
 import os
 import time
 import re
 import json
+from urllib.parse import urlparse
+
 from openai import OpenAI, APITimeoutError
 
 from . import cassette, obs, usage
@@ -24,7 +30,20 @@ try:
 except Exception:
     pass
 
-MODEL = os.environ.get("LLMOD_MODEL", "NBUECSE-gpt-5-mini")
+
+def _env(name, legacy=None):
+    """The first non-blank value of `name`, then of the LLMOD_* name it replaced."""
+    for key in (name, legacy):
+        value = (os.environ.get(key) or "").strip() if key else ""
+        if value:
+            return value
+    return ""
+
+
+# On Azure this is the DEPLOYMENT name, not the model name.
+MODEL = _env("LLM_MODEL", "LLMOD_MODEL")
+# "auto" guesses the family from MODEL; "true" / "false" decide it outright.
+_REASONING_MODE = (_env("LLM_REASONING") or "auto").lower()
 
 # Per-call timeout and retry budget. Reasoning models think before emitting any tokens,
 # so a planner call can legitimately run far longer than a chat-model call.
@@ -106,14 +125,33 @@ class ConfigError(RuntimeError):
     catches this and returns a clean error envelope instead of a stack trace."""
 
 
+# Hosts that serve Azure OpenAI. Their v1 API lives at exactly /openai/v1, with no
+# api-version and no /deployments/<name> segment. The portal's "Target URI" has both, and
+# pasting it here fails as a 404 on every call rather than as a configuration error.
+_AZURE_HOST_SUFFIXES = (".openai.azure.com", ".services.ai.azure.com",
+                        ".cognitiveservices.azure.com")
+
+
 def _require_config():
     """Validate required env vars once. Returns (api_key, base_url)."""
-    api_key = (os.environ.get("LLMOD_API_KEY") or "").strip()
+    api_key = _env("LLM_API_KEY", "LLMOD_API_KEY")
     if not api_key:
-        raise ConfigError("LLMOD_API_KEY is not set")
-    # The SDK appends /chat/completions, so the base URL must carry the /v1 segment.
-    # Without it the default pointed at https://api.llmod.ai/chat/completions.
-    base_url = (os.environ.get("LLMOD_BASE_URL") or "https://api.llmod.ai/v1").strip()
+        raise ConfigError("LLM_API_KEY is not set")
+    # The SDK appends /chat/completions, so the base URL must end at the version segment.
+    base_url = _env("LLM_BASE_URL", "LLMOD_BASE_URL")
+    if not base_url:
+        raise ConfigError("LLM_BASE_URL is not set")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigError(f"LLM_BASE_URL is not a URL: {base_url!r}")
+    if (parsed.hostname.endswith(_AZURE_HOST_SUFFIXES)
+            and (parsed.query or parsed.path.rstrip("/") != "/openai/v1")):
+        raise ConfigError("LLM_BASE_URL for Azure must be https://<resource>.openai.azure.com"
+                          "/openai/v1 (no api-version, no /deployments/ path)")
+    if not MODEL:
+        raise ConfigError("LLM_MODEL is not set (on Azure: the deployment name)")
+    if _REASONING_MODE not in ("auto", "true", "false"):
+        raise ConfigError(f"LLM_REASONING must be auto, true or false, not {_REASONING_MODE!r}")
     return api_key, base_url
 
 
@@ -133,7 +171,14 @@ def _get_client():
 
 
 def _is_reasoning_model(name):
-    """True for models that reject `temperature` and use `max_completion_tokens`."""
+    """True for models that reject `temperature` and use `max_completion_tokens`.
+
+    LLM_REASONING=true/false decides outright. Under "auto" the name is the only evidence,
+    and a wrong guess is a 400 on every call: a reasoning model rejects `temperature` and
+    `max_tokens`.
+    """
+    if _REASONING_MODE in ("true", "false"):
+        return _REASONING_MODE == "true"
     n = (name or "").lower()
     return "gpt-5" in n or bool(re.search(r"(^|[-/])o[134]\b", n))
 

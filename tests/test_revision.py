@@ -84,7 +84,7 @@ def test_revise_is_cheaper_than_planning(patched_agent, scripted_chat, prior_sta
     patched_agent.module.run_agent("User: 2 days in Kyoto\nUser: yes")   # no prior state
 
     assert len(revise_calls) < len(plan_calls)
-    assert len(revise_calls) == 3        # intake + editor + formatter
+    assert len(revise_calls) == 2        # intake + editor; the itinerary is rendered in code
 
 
 def test_revise_reports_when_the_edit_could_not_be_applied(patched_agent, scripted_chat,

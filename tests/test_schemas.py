@@ -43,6 +43,14 @@ def test_open_issues_survive_the_store_round_trip():
     assert dp["open_issues"] == ["Day 1 has no dinner."]     # blanks dropped, not carried
 
 
+def test_travel_tips_survive_the_store_round_trip():
+    """Tips are shown whenever the itinerary is, so a reloaded plan must still carry them."""
+    body = {"days": [{"day": 1, "items": [{"name": "A", "cost_eur": 10}]}]}
+    assert "advice" not in s.validate_draft_plan(body)
+    dp = s.validate_draft_plan(dict(body, advice=["Book the baths ahead.", "", None]))
+    assert dp["advice"] == ["Book the baths ahead."]
+
+
 def test_minimal_plan_never_empty():
     mp = s.minimal_plan({"days": 3, "destination": "Rome"})
     assert len(mp["days"]) == 3 and mp["degraded"] is True

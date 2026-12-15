@@ -32,7 +32,11 @@ def test_branch_C_confirmed_runs_planner(patched_agent, scripted_chat):
     out = patched_agent.module.run_agent(
         "User: 2 days in Kyoto, couple, mid-range, temples\nAgent: ...confirm?\nUser: yes")
     mods = [s["module"] for s in out["steps"]]
-    assert "ReAct Planner" in mods and "Output Formatter" in mods
+    assert "ReAct Planner" in mods
+    # The itinerary is rendered in code from the plan, so it is not a model call and not a
+    # step — but it is still delivered.
+    assert "Output Formatter" not in mods
+    assert "Visit" in out["response"]
     # Steps describe LLM calls only. The intake call is traced under its own name, and the
     # deterministic profiler — which makes no model call — is not a step at all.
     assert mods[0] == "Conversational Intake"
@@ -343,9 +347,12 @@ def test_the_planner_prompt_stays_small(patched_agent):
     from agent import agent as mod
     src = inspect.getsource(mod._plan)
     prompt = src[src.index("sys = ("):src.index('user = "Traveller profile:')]
-    assert len(prompt) < 3200, f"planner prompt is {len(prompt)} chars and calls will be slow"
+    # 3200 -> 3700 when the itinerary began to be rendered in code: the per-item tips the
+    # Output Formatter model used to write must now come from the planner, so the note rule
+    # (about 400 chars) moved into this prompt. That call no longer exists at all.
+    assert len(prompt) < 3700, f"planner prompt is {len(prompt)} chars and calls will be slow"
     # What the audit cannot check must still be instructed.
-    for rule in ("start_time", "lodging", "details", "venue_from", "live prices"):
+    for rule in ("start_time", "lodging", "details", "venue_from", "live prices", "note:"):
         assert rule in prompt, f"dropped a rule nothing else enforces: {rule}"
 
 def test_confirmation_card_shows_every_field_the_traveller_supplied(patched_agent):
@@ -1112,7 +1119,7 @@ def test_running_out_of_call_budget_does_not_lose_the_itinerary(patched_agent):
         raise CallLimitExceeded("per-run LLM call ceiling reached (12/12)")
 
     with patch.object(mod, "chat", boom):
-        out = mod._format({"destination": "Rome", "days": 1}, plan, [])
+        out = mod._format_llm({"destination": "Rome", "days": 1}, plan, [])
     assert "Colosseum" in out, "the finished plan was lost when the call budget ran out"
 
 
@@ -1151,7 +1158,7 @@ def test_no_formatter_failure_can_lose_a_finished_plan(patched_agent):
             raise failure
 
         with patch.object(mod, "chat", boom):
-            out = mod._format({"destination": "Rome", "days": 1}, plan, [])
+            out = mod._format_llm({"destination": "Rome", "days": 1}, plan, [])
         assert "Colosseum" in out, f"the plan was lost when the formatter hit {failure!r}"
 
 
@@ -1376,7 +1383,7 @@ def test_an_unpriced_plan_does_not_render_as_free(patched_agent):
     as free is a claim about money the run never checked."""
     from agent import agent as mod, audit
     prof = {"days": 2, "destination": "nyc", "group": "solo", "budget": "low"}
-    text = mod._format_fallback(prof, audit.salvage_plan(prof, ["MoMA", "High Line"]))
+    text = mod._render_plan(prof, audit.salvage_plan(prof, ["MoMA", "High Line"]))
     assert "€0" not in text
     assert "price not checked" in text
     assert "Costs were not worked out" in text
@@ -1424,14 +1431,14 @@ def test_a_formatter_that_describes_the_plan_instead_of_writing_it_is_rejected(p
 
     blurb = "Great — your 5-day itinerary is ready. Tell me what to change."
     with patch.object(mod, "chat", lambda *a, **k: blurb):
-        text = mod._format(prof, plan, [], run_id="t")
+        text = mod._format_llm(prof, plan, [], run_id="t")
     assert blurb not in text, "a description of the plan is not the plan"
     assert "Central Park walk" in text, "the deterministic renderer should have taken over"
 
     real = ("# 2-day itinerary\n- **09:00** — Central Park walk\n"
             "- **13:00** — Lunch in Midtown\n")
     with patch.object(mod, "chat", lambda *a, **k: real):
-        assert "Central Park walk" in mod._format(prof, plan, [], run_id="t")
+        assert "Central Park walk" in mod._format_llm(prof, plan, [], run_id="t")
 
 
 def test_the_planner_is_told_when_research_time_is_nearly_gone(patched_agent):

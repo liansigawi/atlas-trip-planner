@@ -3,11 +3,11 @@
 One intake call reads the conversation and routes to one of five branches:
   A) required info still missing  -> ask ONE clarifying question, stop.        1 call
   B) complete but unconfirmed     -> show the typed profile, ask to confirm.   1 call
-  C) confirmed, no plan yet       -> ReAct Planner (<-> Reflection) -> Format.  ~9 calls
+  C) confirmed, no plan yet       -> ReAct Planner (<-> Reflection) -> render. ~8 calls
   D) plan exists, user asks a
      question about it            -> Itinerary Q&A, no re-planning.            2 calls
   E) plan exists, user wants a
-     change                       -> Plan Editor -> Output Formatter.          3 calls
+     change                       -> Plan Editor -> render.                    2 calls
 
 Branches D and E are the point of the revision path. "Make day 2 lighter" used to re-run
 the whole planner; it now patches the stored plan, which is roughly a 3x reduction on the
@@ -19,16 +19,25 @@ replayed through the prompt to be revisable. Without Supabase configured the age
 works exactly as before: the caller simply passes no prior state and every turn plans
 fresh. Persistence is an enhancement, never a dependency.
 
+The itinerary the traveller sees is rendered in code from the saved plan, so what is shown
+is exactly what is stored: names, times, durations, costs, notes and map links come from
+the plan, and a day an edit did not touch renders word for word as it did before. The
+plan's open issues are shown with it on every turn that displays it. A model used to write
+this text from the plan; it reworded untouched days on every turn and filled gaps the plan
+did not have. ITINERARY_RENDERER=llm brings it back, for comparison only.
+
 Every LLM call is logged as a step {module, prompt, response} with module names matching
 the architecture diagram (Conversational Intake, ReAct Planner, Plan Editor, Reflection
-Layer, Output Formatter, Itinerary Q&A). Steps contain ONLY real LLM calls — the
-deterministic validation layer in schemas.py is not a model call and is not traced as one.
+Layer, Itinerary Q&A, and Output Formatter when ITINERARY_RENDERER=llm). Steps contain ONLY
+real LLM calls — the deterministic validation layer in schemas.py and the code renderer are
+not model calls and are not traced as one.
 """
 import datetime
 import json
 import os
 import re
 import time
+import unicodedata
 import urllib.parse
 
 from .llm import (chat, is_timeout, parse_json, set_wall as llm_set_wall,
@@ -94,6 +103,11 @@ RESEARCH_LOW_WATER_SECONDS = int(os.environ.get("RESEARCH_LOW_WATER_SECONDS", "1
 #
 MAX_RUN_SECONDS = int(os.environ.get("MAX_RUN_SECONDS", "230"))
 HARD_WALL_SECONDS = int(os.environ.get("HARD_WALL_SECONDS", "250"))
+
+# "code" (default): the itinerary text is rendered from the saved plan. "llm": the Output
+# Formatter model writes it, as it used to — kept for comparison, not recommended: it
+# rewords days nobody changed and can show items the plan does not contain.
+ITINERARY_RENDERER = (os.environ.get("ITINERARY_RENDERER") or "code").strip().lower()
 
 
 def _trace(steps, module, prompt, response):
@@ -742,7 +756,12 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
         '- venue_from: for a journey, where it starts; venue is where it ends. Empty '
         "otherwise.\n"
         "- For MEALS and free time, venue is a NEIGHBOURHOOD or street, never a named "
-        "restaurant. Put the cuisine, price level and where to look in the note.\n\n"
+        "restaurant. Put the cuisine, price level and where to look in the note.\n"
+        "- note: shown to the traveller as written. Main stop: 1-2 short sentences on what to "
+        "do there, why it suits THIS traveller, or a practical tip. Never just restate the "
+        "name. Meals, transfers, free time: one practical sentence. Exact hours, prices or "
+        "facilities only if a tool observation or the live prices give them. No assumptions "
+        "(\"assumed free\").\n\n"
         "PLAN RULES\n"
         "- If the profile gives start_time/start_point, day 1 begins there and then. If it "
         "gives end_time/end_point, the last day must reach it with a 2-3h buffer and nothing "
@@ -972,6 +991,10 @@ def _apply_patch(plan, patch):
     # which is also what clears any entry the edit happened to fix.
     if base.get("open_issues"):
         out["open_issues"] = base["open_issues"]
+    # Travel tips come through verbatim too; _revise_advice then re-checks only the ones
+    # about activities on the days this patch changed.
+    if base.get("advice"):
+        out["advice"] = base["advice"]
     return out, sorted(changed)
 
 
@@ -987,17 +1010,37 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
         "You are the Plan Editor. You are given an existing trip itinerary as JSON and the "
         "traveller's requested change. Apply ONLY that change.\n"
         'Return ONLY JSON: {"thought":"...","days":[{"day":2,"title":"...","items":['
-        '{"time":"09:00","name":"...","duration_min":90,"cost_eur":0,"note":"..."}]}],'
-        '"summary":"one line describing what you changed"}\n'
+        '{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
+        '"cost_eur":0,"note":"..."}]}],'
+        '"summary":"one line describing what you changed",'
+        '"tips":[{"id":0,"verdict":"keep"}]}\n'
         "RULES:\n"
         "- Include ONLY the days you are changing. Days you omit are kept exactly as they are.\n"
         "- Return each changed day COMPLETE, with all of its items — not just the edited item.\n"
+        "- Copy every item you are not changing exactly as it is, venue and note included.\n"
+        "- A new or changed item needs a note written for the traveller: for a main stop, one "
+        "or two short sentences on what to do there, why it suits them, or a practical tip; "
+        "for meals, transfers and free time, one short practical sentence. Never just restate "
+        "the name, and state no opening time, price or facility the itinerary does not "
+        "already give.\n"
         "- Keep the same day numbers. Do not renumber, add, or drop days.\n"
         "- Costs are per person in EUR for the whole trip.\n"
-        "- If the request cannot be satisfied, return an empty days list and explain in summary."
+        "- If the request cannot be satisfied, return an empty days list and explain in summary.\n"
+        '- "tips": one entry per listed travel tip (an empty list when none are listed). '
+        'verdict "keep" if it still holds for the itinerary you return, "drop" if your change '
+        'made it irrelevant or untrue, "rewrite" with the corrected "text" if only part of it '
+        "no longer holds."
     )
+    destination = prof.get("destination", "")
+    linked = [{"id": i, "tip": t} for i, t in enumerate(_advice(plan))
+              if _tip_links(t, plan, destination)]
+    itinerary = {k: v for k, v in plan.items() if k != "advice"}
     user = ("Traveller profile:\n" + json.dumps(schemas.compact_profile(prof), ensure_ascii=False) +
-            "\n\nCurrent itinerary:\n" + json.dumps(plan, ensure_ascii=False) +
+            "\n\nCurrent itinerary:\n" + json.dumps(itinerary, ensure_ascii=False) +
+            ("\n\nTravel tips shown with this itinerary that mention its activities:\n"
+             + json.dumps(linked, ensure_ascii=False)
+             + '\nReturn "tips" with a verdict for each of these ids, judged against the '
+               "itinerary after your change." if linked else "") +
             "\n\nConversation (the requested change is the LAST user message):\n" + conversation)
     msgs = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
 
@@ -1010,15 +1053,106 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
     turn = schemas.as_obj(_chat_json(msgs, temperature=0.3, max_tokens=2400))
     new_plan, changed = _apply_patch(plan, turn)
     summary = schemas._as_str(turn.get("summary"))
+    tip_log = []
+    if changed:
+        new_plan, tip_log = _revise_advice(plan, new_plan, changed, turn.get("tips"),
+                                           destination)
 
     _trace(steps, "Plan Editor",
-           {"profile": schemas.compact_profile(prof), "current_itinerary": plan,
-            "conversation": conversation},
+           {"profile": schemas.compact_profile(prof), "current_itinerary": itinerary,
+            "travel_tips": linked, "conversation": conversation},
            {"thought": turn.get("thought"), "changed_days": changed, "summary": summary,
-            "new_total_eur": new_plan.get("total_cost_eur")})
+            "new_total_eur": new_plan.get("total_cost_eur"), "tips": tip_log})
     obs.log("plan_edited", run_id=run_id, changed_days=changed,
-            cost_eur=new_plan.get("total_cost_eur"))
+            cost_eur=new_plan.get("total_cost_eur"),
+            tips={o: sum(1 for t in tip_log if t["outcome"] == o)
+                  for o in ("kept", "dropped", "rewritten")})
     return new_plan, changed, summary
+
+
+# ---------- Travel tips across an edit ----------
+def _plain(text):
+    """Casefolded, accent-free, single-spaced: "Gellért Hill" and "gellert  hill" match.
+    A typographic apostrophe is folded to a plain one, as models write either."""
+    decomposed = unicodedata.normalize("NFKD", (text or "").replace("’", "'"))
+    return " ".join("".join(c for c in decomposed if not unicodedata.combining(c))
+                    .casefold().split())
+
+
+def _tip_links(tip, plan, destination=""):
+    """The (day, place) pairs a travel tip mentions, matched on the plan's place names.
+
+    A label is an item's venue, or its name when the name is not a generic meal or free-time
+    label ("Lunch" would otherwise match every tip that mentions lunch). The destination
+    itself is skipped: a tip that says "Budapest" is about the trip, not one activity.
+    """
+    text, city = _plain(tip), _plain(destination)
+    links = set()
+    for day in plan.get("days", []):
+        for it in day.get("items", []):
+            name = it.get("name") or ""
+            labels = [it.get("venue") or ""]
+            if not (audit.is_meal(name) or audit.is_flexible(name)):
+                labels.append(name)
+            for label in labels:
+                key = _plain(label)
+                if len(key) >= 4 and key != city and key in text:
+                    links.add((day.get("day"), key))
+    return links
+
+
+def _revise_advice(old_plan, new_plan, changed, verdicts, destination=""):
+    """Carry the travel tips through an edit, re-checking those about changed activities.
+
+    General tips, and tips that mention no activity on a changed day, are kept word for
+    word. A tip that mentions an activity on a changed day is re-checked:
+      * every place it names is gone from the itinerary -> dropped (it cannot apply);
+      * every place it names is still there and one of them is on a day the edit did not
+        touch -> kept word for word (it still applies there: "the Great Market Hall closes
+        at 18:00" holds while day 3 still goes there, whatever happened to day 1);
+      * otherwise the Plan Editor's verdict decides: keep, drop, or a corrected rewrite. That
+        covers "Fisherman's Bastion and Buda Castle are a five-minute walk apart" once the
+        Bastion is gone, though the castle on an untouched day is still there;
+      * no usable verdict -> kept, since something it names is still in the plan.
+    Returns (new_plan, log) where log records each re-checked tip and what happened to it.
+    """
+    by_id = {}
+    for v in schemas._as_list(verdicts):
+        v = schemas.as_obj(v)
+        i = schemas._as_int(v.get("id"), -1)
+        if i >= 0:
+            by_id[i] = v
+    still_there = set()
+    for day in new_plan.get("days", []):
+        for it in day.get("items", []):
+            still_there.update(_plain(x) for x in (it.get("venue"), it.get("name")) if x)
+    kept, log = [], []
+    for i, tip in enumerate(_advice(old_plan)):
+        links = _tip_links(tip, old_plan, destination)
+        if not any(day in changed for day, _ in links):
+            kept.append(tip)
+            continue
+        present = [key in still_there for _, key in links]
+        if all(present) and any(day not in changed for day, _ in links):
+            kept.append(tip)                     # still true of a day nobody touched
+            continue
+        verdict = schemas._as_str(by_id.get(i, {}).get("verdict")).lower()
+        text = schemas.clean_text(by_id.get(i, {}).get("text"))
+        if not any(present):
+            outcome = "dropped"                  # the activity it was about is gone
+        elif verdict == "drop":
+            outcome = "dropped"
+        elif verdict == "rewrite" and text:
+            outcome, tip = "rewritten", text
+        else:
+            outcome = "kept"
+        if outcome != "dropped":
+            kept.append(tip)
+        log.append({"tip": i, "outcome": outcome, "verdict": verdict or None})
+    out = {k: v for k, v in new_plan.items() if k != "advice"}
+    if kept:
+        out["advice"] = list(dict.fromkeys(kept))
+    return out, log
 
 
 # ---------- Module: Itinerary Q&A ----------
@@ -1250,12 +1384,14 @@ def _with_map_links(plan, destination, coords=None):
     return out
 
 
-def _format_fallback(prof, plan, coords=None):
-    """Render the plan as Markdown without an LLM.
+def _render_plan(prof, plan, coords=None):
+    """Render the plan as Markdown, in code, from the plan alone.
 
-    Used when the time budget is spent before the Output Formatter can run, so a turn
-    always returns the itinerary it actually built instead of nothing. Deterministic,
-    costs no tokens, and reuses the same real map links as the LLM path.
+    This is how every itinerary is shown. Each item's name, time, duration, cost, note and
+    map link are the saved values, and nothing is shown that the plan does not contain —
+    a gap stays a gap rather than becoming "free time". The output depends only on the
+    plan and the destination, so a day an edit did not touch renders exactly as before.
+    Deterministic, costs no tokens, and needs no time budget.
     """
     plan = _with_map_links(plan, prof.get("destination", ""), coords)
     dest = prof.get("destination") or "your destination"
@@ -1322,7 +1458,17 @@ def _space_bullets(text):
 
 
 def _format(prof, plan, steps, run_id=None, warnings=None, coords=None, deadline=None):
+    """The itinerary text for a plan: rendered in code unless ITINERARY_RENDERER=llm."""
+    if ITINERARY_RENDERER == "llm":
+        return _format_llm(prof, plan, steps, run_id, warnings, coords, deadline)
+    return _render_plan(prof, plan, coords)
+
+
+def _format_llm(prof, plan, steps, run_id=None, warnings=None, coords=None, deadline=None):
     """Render the plan via the LLM, degrading to the deterministic renderer if it cannot.
+
+    Off by default (see ITINERARY_RENDERER): the model rewrites every day from the plan on
+    every turn, so wording on untouched days drifts and it fills gaps the plan does not have.
 
     Two ways this call fails to produce text, and both were previously shipped straight to
     the user as an empty itinerary — a caveats banner with nothing underneath:
@@ -1330,7 +1476,7 @@ def _format(prof, plan, steps, run_id=None, warnings=None, coords=None, deadline
       * it times out (this is the last and slowest call in the pipeline), or
       * a reasoning model spends its entire completion budget thinking and returns "".
 
-    Either way the plan itself is intact, so falling back to _format_fallback always beats
+    Either way the plan itself is intact, so falling back to _render_plan always beats
     returning nothing.
     """
     usage.set_module("Output Formatter")
@@ -1372,7 +1518,7 @@ def _format(prof, plan, steps, run_id=None, warnings=None, coords=None, deadline
             text = ""
 
     if not _looks_like_itinerary(text, plan):
-        text = _format_fallback(prof, plan, coords)
+        text = _render_plan(prof, plan, coords)
         _trace(steps, "Output Formatter", {"plan": linked},
                {"itinerary_markdown": text, "fallback": True})
         obs.log("format_empty_fallback", run_id=run_id)
@@ -1486,9 +1632,10 @@ def _salvage_response(state, steps):
     if plan.get("days"):
         prof = schemas.as_obj(schemas.as_obj(state).get("profile"))
         return _with_caveats(
-            _format_fallback(prof, plan),
+            _render_plan(prof, plan),
             ["Something went wrong partway through this turn, so here is the itinerary as it "
-             "stood. Tell me what to change and I will pick up from here."])
+             "stood. Tell me what to change and I will pick up from here."]
+            + _open_issues(plan), notes=_advice(plan))
     return ("Something went wrong while I was working on that, and I do not have a plan to "
             "show you yet. Sending the same request again usually works — trips of three or "
             "four days are the most reliable.")
@@ -1521,12 +1668,58 @@ def _with_caveats(response, warnings, notes=None, resumable=False):
     return head + response
 
 
-def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=None):
+def _open_issues(plan):
+    """The defects recorded on a saved plan and not yet resolved."""
+    return [i for i in (schemas.as_obj(plan).get("open_issues") or []) if i]
+
+
+def _advice(plan):
+    """The "good to know" travel tips saved with a plan."""
+    return [t for t in (schemas.as_obj(plan).get("advice") or []) if t]
+
+
+def _reverify_open_issues(old_plan, new_plan, prof):
+    """Carry a plan's open issues through an edit, re-checking the ones code can check.
+
+    A schedule defect is arithmetic over the plan, so after an edit it is recomputed: one
+    the edit fixed is dropped and one the edit introduced is added. Everything else — the
+    critic's judgements, opening-hours clashes found with hours this turn did not look up —
+    cannot be re-checked here and is kept as written. An edit to day 2 therefore never
+    clears a warning about day 1. It used to: the revision showed none of the plan's open
+    issues, so a gap still in the saved itinerary vanished from the screen.
+    """
+    before = set(audit.check_schedule(old_plan, prof))
+    after = audit.check_schedule(new_plan, prof)
+    kept = [i for i in _open_issues(old_plan) if i not in before or i in after]
+    added = [d for d in after if d not in before]
+    issues = list(dict.fromkeys(kept + added))
+    out = {k: v for k, v in new_plan.items() if k != "open_issues"}
+    if issues:
+        out["open_issues"] = issues
+    return out
+
+
+def _changed_days_line(changed, total_days):
+    """One deterministic line saying what an edit touched, e.g. "Updated day 2."."""
+    nums = [str(n) for n in changed]
+    which = (f"day {nums[0]}" if len(nums) == 1
+             else "days " + ", ".join(nums[:-1]) + f" and {nums[-1]}")
+    rest = " The other days are unchanged." if len(nums) < total_days else ""
+    return f"**Updated {which}.**{rest}"
+
+
+def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=None,
+             lead=None):
     """Shared tail for the branches that hand back an itinerary.
 
-    Runs the deterministic budget guard, then formats — via the LLM when there is time
-    left, deterministically when there is not, so a turn always returns the plan it built.
+    Runs the deterministic budget guard, adds the plan's open issues to the warnings and
+    its saved travel tips to the notes — both belong to the plan, so they are shown every
+    time it is, not only on the turn that produced them — then renders the plan. `lead` is
+    an optional line above the itinerary.
     """
+    warnings.extend(i for i in _open_issues(plan) if i not in warnings)
+    notes = list(notes or [])
+    notes.extend(t for t in _advice(plan) if t not in notes)
     ceiling = schemas.budget_ceiling_eur(prof)
     total = plan.get("total_cost_eur", 0)
     if total > ceiling:
@@ -1539,8 +1732,8 @@ def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=N
     elif plan.get("degraded"):
         warnings.append("The planner could not fully build this itinerary; some days are placeholders.")
 
-    if _expired(deadline):
-        response = _format_fallback(prof, plan, coords)
+    if ITINERARY_RENDERER == "llm" and _expired(deadline):
+        response = _render_plan(prof, plan, coords)
         _trace(steps, "Output Formatter", {"plan": plan},
                {"itinerary_markdown": response, "fallback": True})
         # Not surfaced to the traveller: the itinerary is the same itinerary either way, and
@@ -1548,6 +1741,8 @@ def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=N
         obs.log("format_fallback", run_id=run_id)
     else:
         response = _format(prof, plan, steps, run_id, warnings, coords, deadline)
+    if lead:
+        response = f"{lead}\n\n{response}"
     return _with_caveats(response, warnings, notes,
                          resumable=bool(plan.get("open_issues")))
 
@@ -1567,8 +1762,9 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     warnings = []
     if _expired(deadline):
         return plan, _with_caveats(
-            _format_fallback(prof, plan),
-            ["Ran out of time before I could work on the outstanding issues."] + outstanding)
+            _render_plan(prof, plan),
+            ["Ran out of time before I could work on the outstanding issues."] + outstanding,
+            notes=_advice(plan))
 
     # The fix pass is told not to look anything up, so anything it needs has to be in the
     # prompt already. Costs are the commonest thing a review leaves outstanding, and a
@@ -1605,6 +1801,10 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
         warnings.extend(fixed["open_issues"])
     else:
         fixed.pop("open_issues", None)
+    # The review just read the whole corrected plan, so its tips replace the old ones. With
+    # no review (out of time, or it failed) the tips already saved still stand.
+    if notes:
+        fixed["advice"] = list(dict.fromkeys(notes))
     response = _deliver(prof, fixed, steps, run_id, deadline, warnings, notes,
                         coords=_safe_geocode(prof.get("destination", "")))
     return fixed, response
@@ -1726,20 +1926,26 @@ def _run_turn(user_prompt, steps, state=None):
         if _expired(deadline):
             # No budget to edit; hand back what exists rather than nothing.
             return {"response": _with_caveats(
-                        _format_fallback(base, prior_plan),
-                        ["Ran out of time before the change could be applied."]),
+                        _render_plan(base, prior_plan),
+                        ["Ran out of time before the change could be applied."]
+                        + _open_issues(prior_plan), notes=_advice(prior_plan),
+                        resumable=bool(_open_issues(prior_plan))),
                     "steps": steps, "state": {"profile": base, "plan": prior_plan},
                     "branch": "revise"}
 
         new_plan, changed, summary = _edit_plan(base, prior_plan, conversation, steps, run_id)
+        lead = None
         if not changed:
             warnings.append("I could not apply that change"
                             + (f" — {summary}" if summary else ", so the plan is unchanged."))
             new_plan = prior_plan
+        else:
+            new_plan = _reverify_open_issues(prior_plan, new_plan, base)
+            lead = _changed_days_line(changed, len(new_plan.get("days", [])))
         # No critic pass here: a revision is a bounded, user-requested edit and the
-        # deterministic budget guard below still runs. That keeps this branch at 3 calls.
+        # deterministic budget guard below still runs. That keeps this branch at 2 calls.
         response = _deliver(base, new_plan, steps, run_id, deadline, warnings,
-                            coords=_safe_geocode(base.get('destination', '')))
+                            coords=_safe_geocode(base.get('destination', '')), lead=lead)
         obs.log("run_end", run_id=run_id, branch="revise", changed_days=changed,
                 steps=len(steps))
         return {"response": response, "steps": steps,
@@ -1781,6 +1987,7 @@ def _run_turn(user_prompt, steps, state=None):
                   forecast=forecast, prices=prices, hours_seen=hours_seen,
                   coords_seen=coords_seen, city_coords=coords)
     notes = []          # advisory travel tips; shown apart from the defect warnings
+    tips = []           # the critic's share of `notes`, saved with the plan as `advice`
     unresolved = []     # defects being shipped rather than fixed; see _unfixed() below
 
     def _unfixed(defects):
@@ -1829,6 +2036,7 @@ def _run_turn(user_prompt, steps, state=None):
             _unfixed(found)
             break
         notes.extend(v["be_aware"])   # kept even on PASS — these are useful, not failures
+        tips.extend(v["be_aware"])
         if v["verdict"] == "PASS":
             break
         # Only the clock stops a fix. Reserving room for a whole fresh plan plus another
@@ -1878,6 +2086,10 @@ def _run_turn(user_prompt, steps, state=None):
     # and have the agent act on it, and it survives being stored and reloaded.
     if unresolved:
         draft["open_issues"] = list(dict.fromkeys(unresolved))
+    # Saved with the plan so they are shown again with it after an edit. The travel-times
+    # line is left out: it describes this turn's measurement, not the trip.
+    if tips:
+        draft["advice"] = list(dict.fromkeys(tips))
     response = _deliver(prof, draft, steps, run_id, deadline, warnings, notes, coords)
     obs.log("run_end", run_id=run_id, branch="plan", steps=len(steps), warnings=len(warnings))
     return {"response": response, "steps": steps,

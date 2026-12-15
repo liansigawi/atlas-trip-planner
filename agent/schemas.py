@@ -410,6 +410,12 @@ def validate_draft_plan(obj):
     unresolved = [t for t in (clean_text(x) for x in _as_list(o.get("open_issues"))) if t]
     if unresolved:
         out["open_issues"] = unresolved
+    # The critic's "good to know" travel tips, kept for the same reason: they are shown
+    # whenever the itinerary is, so they have to survive being stored and reloaded. Lost
+    # here, they vanished from the screen the first time the traveller edited a day.
+    advice = [t for t in (clean_text(x) for x in _as_list(o.get("advice"))) if t]
+    if advice:
+        out["advice"] = advice
     return out
 
 

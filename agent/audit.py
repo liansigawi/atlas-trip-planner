@@ -43,6 +43,21 @@ def is_flexible(name):
     return any(w in n for w in _FLEXIBLE_WORDS)
 
 
+# Items whose value is the journey rather than the place.
+#
+# Narrowed deliberately. "back to", "return to" and "depart" also describe ordinary stops
+# ("head back to the square for dinner"), so they turned sightseeing into routes. What is
+# left names a mode of travel or an explicit transfer.
+_TRANSFER_HINTS = ("transfer", "travel to", "walk to", "tram to", "metro to", "train to",
+                   "bus to", "taxi to", "drive to", "ride to", "transit to", "journey to",
+                   "to the airport", "to airport", "to the station", "to the hotel")
+
+
+def is_transfer(name):
+    n = (name or "").strip().lower()
+    return any(h in n for h in _TRANSFER_HINTS)
+
+
 def looks_like_a_business(venue):
     """Heuristic: does this venue name an establishment rather than an area?"""
     v = (venue or "").strip().lower()
@@ -189,6 +204,14 @@ def _clock_in(text):
     return dates.clock(text)
 
 
+def _last_day(days):
+    """The last day with anything in it, by day number. Live, a 7-day draft came back with
+    an empty day 8 after day 7; read as the last day, it hid day 7's departure from the
+    check."""
+    full = [d for d in days if d.get("items")]
+    return max(full, key=lambda d: d.get("day") or 0) if full else None
+
+
 def _check_trip_anchors(plan, profile):
     """The stated start and end of the trip are hard constraints, not preferences."""
     out = []
@@ -205,16 +228,96 @@ def _check_trip_anchors(plan, profile):
                        f"until {_hhmm(start_clock)}.")
 
     end_clock = _clock_in(profile.get("end_time"))
-    if end_clock is not None:
+    last = _last_day(days)
+    if end_clock is not None and last:
         ends = [(_minutes(i.get("time")) or 0) + int(i.get("duration_min") or 0)
-                for i in days[-1].get("items", []) if _minutes(i.get("time")) is not None]
+                for i in last.get("items", []) if _minutes(i.get("time")) is not None]
         if ends and max(ends) > end_clock:
             out.append(f"The last day runs to {_hhmm(max(ends))}, past the "
                        f"{_hhmm(end_clock)} departure.")
-        elif ends and profile.get("end_point") and end_clock - max(ends) < 120:
+        elif ends and profile.get("end_point") \
+                and end_clock - max(ends) < DEPARTURE_BUFFER_MIN:
             out.append(f"Only {end_clock - max(ends)} min between the last activity and the "
                        f"{_hhmm(end_clock)} departure — too tight.")
     return out
+
+
+# Time between reaching the end point (an airport, a station) and departing. The planner is
+# asked for 2-3h, and less than this is reported as too tight.
+DEPARTURE_BUFFER_MIN = 120
+# Earliest the last day may be made to start when it is laid out back from the departure.
+_EARLIEST_LAST_DAY = 8 * 60
+
+
+def _lay_back(spans, latest, floor):
+    """(start, duration) spans laid out backward from `latest`: each ends by the time the
+    next one starts and moves no earlier than that needs. None when the first would start
+    before `floor`."""
+    out, cursor = [], latest
+    for start, dur in reversed(spans):
+        end = min(start + dur, cursor)
+        start = end - dur
+        if start < floor:
+            return None
+        out.append((start, dur))
+        cursor = start
+    return out[::-1]
+
+
+def fit_departure(plan, profile):
+    """Lay the last day out backward from the departure, so it reaches the end point with
+    the buffer to spare. Returns (plan, arrival) — arrival in minutes after midnight when the
+    day was moved, else None and the plan unchanged.
+
+    Observed: told to leave 2-3h, the planner had the airport taxi arrive at 13:00 for a
+    14:00 flight; sent back to fix it, it made that 13:00 → 12:00 → 13:00 again across runs.
+    Arithmetic, so done here: the last item ends at departure minus the buffer, and each
+    earlier one ends by the time the next starts — moved earlier, keeping its length, only as
+    far as that needs. If that would start the day earlier than it starts now, stops other
+    than journeys are shortened to two-thirds (30 min at least) first; if it still cannot
+    fit, the day may start at 08:00. A day that does not fit even so is left as it was, and
+    the check above still reports it.
+    """
+    profile = profile or {}
+    end_clock = _clock_in(profile.get("end_time"))
+    days = plan.get("days") or []
+    last = _last_day(days)
+    if end_clock is None or last is None:
+        return plan, None
+    latest = end_clock - (DEPARTURE_BUFFER_MIN if profile.get("end_point") else 0)
+    timed = [(i, _minutes(it.get("time")), _duration_of(it), it)
+             for i, it in enumerate(last.get("items", [])) if _minutes(it.get("time")) is not None]
+    if not timed or max(s + d for _, s, d, _ in timed) <= latest:
+        return plan, None
+    starts = [s for _, s, _, _ in timed]
+    # An item at or after the departure ("Flight home, 14:00") is not part of the day, and a
+    # day listed out of order is the schedule check's to report; neither is rearranged.
+    if starts != sorted(starts) or max(starts) >= end_clock:
+        return plan, None
+    full = [(s, d) for _, s, d, _ in timed]
+    # A journey keeps its length, by the rule the map links use: it has a starting point and
+    # its name says it is one. The planner fills venue_from loosely — live, a market visit and
+    # breakfast had one — so venue_from alone would leave nothing to shorten.
+    def keeps_length(n, it):
+        return n == len(timed) - 1 or bool(it.get("venue_from") and is_transfer(it.get("name")))
+
+    short = [(s, d if keeps_length(n, it) else min(d, max(30, round(d * 2 / 3))))
+             for n, (_, s, d, it) in enumerate(timed)]
+    first, early = starts[0], min(starts[0], _EARLIEST_LAST_DAY)
+    for floor, spans in ((first, full), (first, short), (early, full), (early, short)):
+        laid = _lay_back(spans, latest, floor)
+        if laid:
+            break
+    else:
+        return plan, None
+    items = list(last.get("items", []))
+    for (i, _, _, it), (start, dur) in zip(timed, laid):
+        moved = {**it, "time": _hhmm(start)}
+        if not is_overnight(it):
+            moved["duration_min"] = dur
+        items[i] = moved
+    return ({**plan, "days": [{**d, "items": items} if d is last else d for d in days]},
+            max(s + d for s, d in laid))
 
 
 # --- Opening hours ----------------------------------------------------------------------
@@ -289,15 +392,61 @@ def _weekdays(selector):
     return out
 
 
-def hours_on(spec, weekday):
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MON = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+# One date range of an OSM rule: "mar-sep", "apr 01-nov 05", "jan 01-04", "dec 24", "nov".
+_DATE_RANGE = (rf"{_MON}(?:\s*\d{{1,2}})?"
+               rf"(?:\s*-\s*(?:{_MON}(?:\s*\d{{1,2}})?|\d{{1,2}}))?")
+_DATE_SELECTOR = re.compile(rf"^({_DATE_RANGE}(?:\s*,\s*{_DATE_RANGE})*)\s+(.+)$")
+_ONE_RANGE = re.compile(rf"^({_MON})(?:\s*(\d{{1,2}}))?"
+                        rf"(?:\s*-\s*(?:({_MON})(?:\s*(\d{{1,2}}))?|(\d{{1,2}})))?$")
+
+
+def _date_ranges(selector):
+    """[((month, day), (month, day))] for "jan 01-04,mar 01-apr 27"; None if unreadable.
+    A month alone is the whole month: "mar-sep" runs from 1 March to the end of September."""
+    out = []
+    for part in selector.split(","):
+        m = _ONE_RANGE.match(part.strip())
+        if not m:
+            return None
+        mon1, day1, mon2, day2, day_only = m.groups()
+        start = (_MONTHS.index(mon1) + 1, int(day1) if day1 else 1)
+        if mon2:
+            end = (_MONTHS.index(mon2) + 1, int(day2) if day2 else 31)
+        elif day_only:
+            end = (start[0], int(day_only))
+        else:
+            end = (start[0], start[1] if day1 else 31)
+        out.append((start, end))
+    return out
+
+
+def _in_dates(date, ranges):
+    """Whether a date falls in any of the ranges; "nov-feb" runs over the new year."""
+    x = (date.month, date.day)
+    return any(a <= x <= b if a <= b else (x >= a or x <= b) for a, b in ranges)
+
+
+def has_dates(spec):
+    """Whether an opening_hours spec has rules for some dates or months only."""
+    return any(_DATE_SELECTOR.match(r.strip()) for r in (spec or "").lower().split(";"))
+
+
+def hours_on(spec, weekday, date=None):
     """(open, close) spans on a weekday (0 = Monday); [] when the spec says it is closed
     that day; None when the spec is beyond simple reading — callers then fall back to the
     weekday-blind check rather than guess.
 
     "Mo-Fr 06:00-18:00; Sa 06:00-16:00; Su 10:00-16:00" on a Saturday is 06:00-16:00. Later
     rules override earlier ones, as in OpenStreetMap. Public-holiday rules ("PH off") are
-    skipped: the dates checked here are not known to be holidays. Month or date rules
-    ("Dec 24 off") make the whole spec unreadable.
+    skipped: the dates checked here are not known to be holidays.
+
+    Rules for some dates or months ("Apr 01-Nov 05 Tu-Su 09:00-17:00", "Nov-Feb Fr
+    10:00-14:00", "Dec 24 off") are read when `date` is given and make the spec unreadable
+    when it is not. Observed: the open-air museum's "Apr 01-Nov 05 Tu-Su 09:00-17:00" was
+    treated as unknown, and a visit on Monday 20 December — closed for the winter, and on
+    Mondays — went unreported. A date no rule covers is closed, as a weekday is.
     """
     s = (spec or "").strip().lower()
     if not s:
@@ -308,14 +457,21 @@ def hours_on(spec, weekday):
     for rule in (r.strip() for r in s.split(";")):
         if not rule or rule.startswith("ph"):
             continue
+        in_dates = True
+        dated = _DATE_SELECTOR.match(rule)
+        if dated:
+            ranges = _date_ranges(dated.group(1))
+            if date is None or ranges is None:
+                return None
+            in_dates, rule = _in_dates(date, ranges), dated.group(2).strip()
         m = _DAY_SELECTOR.match(rule)
         if m:
             days, times = _weekdays(m.group(1)), m.group(2).strip()
-        elif _TIMES_ONLY.match(rule):
+        elif rule in ("off", "closed") or _TIMES_ONLY.match(rule):
             days, times = set(range(7)), rule
         else:
             return None
-        if weekday not in days:
+        if not in_dates or weekday not in days:
             continue
         if times in ("off", "closed"):
             found = []
@@ -350,19 +506,26 @@ def check_opening_hours(plan, hours_by_venue, profile=None):
             if not spec or start is None:
                 continue
             end = start + max(0, int(it.get("duration_min") or 0))
-            spans = hours_on(spec, weekday) if weekday is not None else None
-            if spans == []:
-                name = _WEEKDAY_NAMES[weekday]
-                problems.append(f"Day {n}: on {name}, '{it.get('name')}' is scheduled but "
-                                f"{it.get('venue')} is closed on {name}s ({spec}).")
-                continue
+            spans = hours_on(spec, weekday, on[n]) if weekday is not None else None
             if spans is not None:
-                if not any(o <= start and end <= c for o, c in spans):
+                name = _WEEKDAY_NAMES[weekday]
+                # Hours that change with the season hold for that date, not for every such
+                # weekday, and the message says so.
+                dated = has_dates(spec)
+                when = f"{name} {on[n].day} {on[n]:%B}" if dated else name
+                shown = " ".join(spec.split())
+                if spans == []:
+                    problems.append(
+                        f"Day {n}: on {when}, '{it.get('name')}' is scheduled but "
+                        f"{it.get('venue')} is closed "
+                        + (("that day" + (f" ({shown})" if len(shown) <= 80 else ""))
+                           if dated else f"on {name}s ({shown})") + ".")
+                elif not any(o <= start and end <= c for o, c in spans):
                     hours = ", ".join(f"{_hhmm(o)}-{_hhmm(c)}" for o, c in spans)
-                    name = _WEEKDAY_NAMES[weekday]
-                    problems.append(f"Day {n}: on {name}, '{it.get('name')}' is "
+                    problems.append(f"Day {n}: on {when}, '{it.get('name')}' is "
                                     f"{_hhmm(start)}-{_hhmm(end)} but {it.get('venue')} is "
-                                    f"open {hours} on {name}s.")
+                                    f"open {hours} " + ("that day." if dated
+                                                        else f"on {name}s."))
                 continue
             spans = _parse_osm_hours(spec)
             if spans and not any(o <= start and end <= c for o, c in spans):

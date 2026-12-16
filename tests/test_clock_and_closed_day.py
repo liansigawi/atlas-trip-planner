@@ -24,9 +24,15 @@ WEEK = {"destination": "Budapest", "days": 7, "group": "couple", "budget": "mid-
         "when": "December 17-23, 2027"}
 
 
+# A different stop each day: the same one all week is now a defect of its own.
+STOPS = {1: "Great Market Hall", 2: "Fisherman's Bastion", 3: "Gellért Hill",
+         5: "St. Stephen's Basilica", 6: "Hungarian Parliament Building",
+         7: "Dohány Street Synagogue"}
+
+
 def _week(**extra):
     """Seven days; House of Terror on day 4 at 11:00 unless moved."""
-    days = {n: _day(n, "Great Market Hall") for n in range(1, 8)}
+    days = {n: _day(n, STOPS[n]) for n in STOPS}
     days[4] = _day(4, "Vajdahunyad Castle", "House of Terror")
     days.update(extra)
     return _plan(*[days[n] for n in range(1, 8)])
@@ -69,7 +75,7 @@ def test_the_fix_is_given_each_stops_hours_on_each_trip_day(patched_agent):
     mod = patched_agent.module
     plan = _week()
     seen = {"House of Terror": HOT, "great market hall": MARKET_HOURS,
-            "Vajdahunyad Castle": "Dec 24 off; Mo-Su 10:00-17:00",     # beyond simple reading
+            "Vajdahunyad Castle": "Mo-Su sunrise-sunset",             # beyond simple reading
             "Somewhere Else": "Mo-Su 09:00-17:00"}                      # not in the plan
     hours = {h["venue"]: h for h in mod._hours_for_fix(plan, WEEK, seen)}
     assert set(hours) == {"House of Terror", "Great Market Hall", "Vajdahunyad Castle"}
@@ -78,7 +84,7 @@ def test_the_fix_is_given_each_stops_hours_on_each_trip_day(patched_agent):
         "5": "10:00-18:00", "6": "10:00-18:00", "7": "10:00-18:00"}
     assert hours["Great Market Hall"]["by_trip_day"]["2"] == "06:00-16:00"      # Saturday
     assert hours["Vajdahunyad Castle"] == {"venue": "Vajdahunyad Castle",
-                                           "hours": "Dec 24 off; Mo-Su 10:00-17:00"}
+                                           "hours": "Mo-Su sunrise-sunset"}
     # Without dates there are no trip days to give, only the hours.
     undated = mod._hours_for_fix(plan, dict(WEEK, when=""), seen)
     assert {"venue": "House of Terror", "hours": HOT} in undated
@@ -98,7 +104,7 @@ def test_a_fix_that_moves_the_stop_to_an_open_day_clears_the_warning(patched_age
     mod = patched_agent.module
     moved = _week()
     moved["days"][3] = _day(4, "Vajdahunyad Castle", "Széchenyi Thermal Bath")
-    moved["days"][4] = _day(5, "Great Market Hall", "House of Terror")    # Tuesday, 11:00
+    moved["days"][4] = _day(5, STOPS[5], "House of Terror")    # Tuesday, 11:00
     out, prompts, _ = _closed_monday_run(mod, moved)
 
     fix = prompts["planner"][1]
@@ -165,14 +171,16 @@ def test_saved_hours_recheck_an_edit_and_the_other_days_stay_the_same(patched_ag
            [d for d in old["days"] if d["day"] != 2]
 
     # An edit that moves the visit to Tuesday clears it.
-    move = {"days": [_day(4, "Vajdahunyad Castle"), _day(5, "Great Market Hall",
-                                                         "House of Terror")]}
+    move = {"days": [_day(4, "Vajdahunyad Castle"), _day(5, STOPS[5], "House of Terror")]}
     fixed, _ = mod._apply_patch(old, move)
     assert "open_issues" not in mod._reverify_open_issues(old, fixed, WEEK)
 
-    # An edit that moves it back onto Monday is caught, though no lookup ran this turn.
+    # An edit that puts it back on Monday is caught, though no lookup ran this turn — and,
+    # with the Tuesday visit still there, so is the repeat.
     back, _ = mod._apply_patch(fixed, {"days": [_week()["days"][3]]})
-    assert mod._reverify_open_issues(fixed, back, WEEK)["open_issues"] == [MONDAY_DEFECT]
+    assert mod._reverify_open_issues(fixed, back, WEEK)["open_issues"] == [
+        MONDAY_DEFECT, ("Day 5: 'House of Terror' repeats House of Terror from day 4 — keep "
+                        "it on one day and choose another stop here.")]
 
 
 def test_continue_rechecks_against_the_saved_hours(patched_agent):

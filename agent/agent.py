@@ -676,9 +676,10 @@ def _is_computed_defect(text):
 
 
 def _computed_defects(plan, prof, hours_seen=None):
-    """Every defect code can prove: timing, the days asked for, and hours a lookup returned."""
+    """Every defect code can prove: timing, the days asked for, hours a lookup returned, and
+    a stop scheduled on more than one day."""
     return (audit.check_schedule(plan, prof) + audit.check_days(plan, prof)
-            + audit.check_opening_hours(plan, hours_seen, prof))
+            + audit.check_opening_hours(plan, hours_seen, prof) + _duplicate_stops(plan, prof))
 
 
 def _plan_hours(plan, hours_seen):
@@ -710,7 +711,7 @@ def _hours_for_fix(plan, prof, hours_seen):
         entry = {"venue": venue, "hours": spec}
         by_day = {}
         for n, date in sorted(on.items()):
-            spans = audit.hours_on(spec, date.weekday())
+            spans = audit.hours_on(spec, date.weekday(), date)
             if spans is None:          # beyond simple reading: the raw hours only
                 by_day = {}
                 break
@@ -720,6 +721,225 @@ def _hours_for_fix(plan, prof, hours_seen):
             entry["by_trip_day"] = by_day
         out.append(entry)
     return out
+
+
+def _fit_departure(plan, prof, notes=None):
+    """The plan with its last day laid out back from the departure (audit.fit_departure),
+    and a note for the traveller saying so, added once to `notes`."""
+    plan, arrival = audit.fit_departure(plan, prof)
+    if arrival is not None and notes is not None:
+        note = (f"Day {audit._last_day(plan.get('days') or [])['day']} is timed back from the "
+                f"{audit._hhmm(audit._clock_in(prof.get('end_time')))} departure, so you reach "
+                f"{prof.get('end_point') or 'it'} by {audit._hhmm(arrival)}.")
+        notes[:] = [n for n in notes if " is timed back from the " not in n] + [note]
+    return plan
+
+
+def _day_trip_day(plan):
+    """The day of the plan already spent on its optional day trip, or None: a day whose town
+    is the trip's, or with a stop of the trip's or a place named after its town."""
+    trip = plan.get("day_trip") or {}
+    town = (trip.get("town") or "").split(",")[0]
+    if not town:
+        return None
+    words = set(places.tokens(town))
+    towns = places.town_words(town)
+    for day in plan.get("days", []):
+        if _plain((day.get("town") or "").split(",")[0]) == _plain(town):
+            return day
+        for item in day.get("items", []):
+            venue = item.get("venue") or ""
+            if venue and (words <= set(places.tokens(venue))
+                          or any(places.same_place(venue, s, towns)
+                                 for s in trip.get("stops") or [])):
+                return day
+    return None
+
+
+def _absorb_day_trip(plan, prof):
+    """Drop the optional day trip once a day of the plan goes there. In place, like
+    _flag_partial; returns that day's number, or None.
+
+    Observed: a fix replaced a museum's closing day with the Szentendre trip the plan had
+    suggested, and the suggestion below the plan still offered Szentendre "instead of day 4".
+    A repair, an edit or a "continue" can each schedule it, so every itinerary is checked on
+    its way out (_deliver), and the plan branch and "continue" check before looking stops up.
+    The day takes the trip's town, so its stops are looked up around Szentendre, not Budapest.
+    """
+    day = _day_trip_day(plan)
+    if day is None:
+        return None
+    destination = _plain((prof.get("destination") or "").split(",")[0])
+    if not day.get("town") or _plain(day["town"].split(",")[0]) == destination:
+        day["town"] = plan["day_trip"]["town"]
+    plan.pop("day_trip")
+    return day.get("day")
+
+
+def _same_stop(a, b, prof, town=""):
+    return places.same_place(a, b, places.town_words(prof.get("destination"), town))
+
+
+def _base_or_journey(item):
+    """A journey, or a place the traveller sleeps at or passes through — a hotel, a station,
+    an airport. These come back day after day by nature: live, "Return to Budapest" at the
+    couple's hotel was reported as repeating day 1's check-in."""
+    name = item.get("name") or ""
+    if _is_transfer(name) or _JOURNEY_WORDS.search(name):
+        return True
+    return any(places.kind_of(t) in ("lodging", "station")
+               for t in places.tokens(item.get("venue") or ""))
+
+
+def _duplicate_stops(plan, prof):
+    """A defect for each day that repeats a main stop an earlier day already has.
+
+    Observed: told the National Museum and House of Terror were closed on Monday, a repair
+    copied both onto Tuesday as well — the museum was then on days 1, 4 and 5 — and only the
+    reviewer, by chance, noticed. Meals, free time, journeys and areas are not stops (the
+    same neighbourhood for dinner twice is fine), and a stop twice in one day is the
+    schedule check's business. Each defect starts "Day N:", so it is re-checked after a fix.
+    """
+    first_day = []          # (venue, day) of each stop's first day
+    out = []
+    for day in plan.get("days", []):
+        town = _day_town(day, prof)
+        this_day = []
+        for item in day.get("items", []):
+            if not _is_main_stop(item, prof, town) or _base_or_journey(item):
+                continue
+            venue = item["venue"]
+            earlier = next(((v, n) for v, n in first_day if _same_stop(venue, v, prof, town)),
+                           None)
+            if earlier is not None and not any(_same_stop(venue, v, prof, town)
+                                               for v in this_day):
+                out.append(f"Day {day.get('day')}: '{item.get('name')}' repeats {earlier[0]} "
+                           f"from day {earlier[1]} — keep it on one day and choose another "
+                           "stop here.")
+            this_day.append(venue)
+        first_day.extend((v, day.get("day")) for v in this_day
+                         if not any(_same_stop(v, w, prof) for w, _ in first_day))
+    return out
+
+
+def _move_closed_stops(plan, prof, hours_seen, notes=None):
+    """Move each stop off a day it is closed, in code, where the hours allow. Returns the plan.
+
+    Observed: told a museum was closed on Monday, the repair step fixed it in 4 of 8 live
+    attempts; otherwise it swapped in another museum closed on Mondays, or copied stops onto
+    other days. Which day a stop is open is arithmetic over hours already looked up, so:
+
+      * a stop that is also on a day it is open loses its copy on the closed day;
+      * otherwise it swaps time slots with a stop on another day in the same town, when each
+        is open in the other's slot and each slot has room for the other's length — the
+        other stop's hours must be known, since an unknown could be closed too.
+
+    Anything else is left for the repair step and, failing that, shown as a warning. Only a
+    day the hours say the place is closed all day is handled; a stop open that day but at
+    other hours stays the repair step's.
+    """
+    on = dates.day_dates(prof)
+    lookup = {k.strip().lower(): v for k, v in (hours_seen or {}).items() if v}
+    if not on or not lookup:
+        return plan
+    days = [{**d, "items": [dict(i) for i in d.get("items", [])]} for d in plan.get("days", [])]
+
+    def spans(item, day):
+        spec = lookup.get((item.get("venue") or "").strip().lower())
+        date = on.get(day.get("day"))
+        return audit.hours_on(spec, date.weekday(), date) if spec and date else None
+
+    def fits(item, day, start):
+        """Open on `day` for the whole of `item`'s length from `start`; False if unknown."""
+        hours = spans(item, day)
+        end = start + int(item.get("duration_min") or 0)
+        return bool(hours) and any(o <= start and end <= c for o, c in hours)
+
+    def room(day, index):
+        """Minutes from this item's start to the next timed item's (or 23:00)."""
+        start = audit._minutes(day["items"][index].get("time"))
+        later = [m for m in (audit._minutes(i.get("time")) for i in day["items"][index + 1:])
+                 if m is not None and m >= start]
+        return (min(later) if later else 23 * 60) - start
+
+    def town_of(day):
+        return _plain(_day_town(day, prof).split(",")[0])
+
+    moved = []
+    for day in days:
+        town = _day_town(day, prof)
+        for index, item in enumerate(list(day["items"])):
+            if item not in day["items"] or not _is_main_stop(item, prof, town) \
+                    or _base_or_journey(item) or spans(item, day) != []:
+                continue
+            venue, when = item["venue"], dates.short(on[day["day"]])
+            # Already on a day it is open: this copy goes.
+            kept = next((d for d in days if d is not day and any(
+                _same_stop(venue, i.get("venue") or "", prof, town)
+                and fits(i, d, audit._minutes(i.get("time")) or 0) for i in d["items"])), None)
+            if kept is not None:
+                day["items"].remove(item)
+                moved.append(f"{venue} is on day {kept['day']} only: it is closed on day "
+                             f"{day['day']} ({when}).")
+                continue
+            here = day["items"].index(item)
+            start = audit._minutes(item.get("time"))
+            if start is None:
+                continue
+            others = sorted((d for d in days if d is not day and town_of(d) == town_of(day)),
+                            key=lambda d: abs((d.get("day") or 0) - (day.get("day") or 0)))
+            for other in others:
+                if any(_same_stop(venue, i.get("venue") or "", prof, town)
+                       for i in other["items"]):
+                    continue
+                swap = next((k for k, cand in enumerate(other["items"])
+                             if _is_main_stop(cand, prof, town) and not _base_or_journey(cand)
+                             and audit._minutes(cand.get("time")) is not None
+                             and not any(_same_stop(cand["venue"], i.get("venue") or "",
+                                                    prof, town) for i in day["items"])
+                             and fits(item, other, audit._minutes(cand.get("time")))
+                             and fits(cand, day, start)
+                             and int(item.get("duration_min") or 0) <= room(other, k)
+                             and int(cand.get("duration_min") or 0) <= room(day, here)), None)
+                if swap is None:
+                    continue
+                cand = other["items"][swap]
+                other["items"][swap] = {**item, "time": cand["time"]}
+                day["items"][here] = {**cand, "time": item["time"]}
+                moved.append(f"{venue} is on day {other['day']} "
+                             f"({dates.short(on[other['day']])}) rather than day {day['day']} "
+                             f"({when}), when it is closed; {cand['venue']} took its place.")
+                break
+    if not moved:
+        return plan
+    if notes is not None:
+        notes.extend(m for m in moved if m not in notes)
+    return {**plan, "days": days}
+
+
+def _saved_lookups(plan, prof):
+    """The checks a saved plan's stops already had, as (lookups, evidence), so a "continue"
+    looks up only the stops its fix adds.
+
+    The plan keeps each stop's outcome as its mark: unmarked stops count as confirmed and
+    marked ones as tried and not confirmed — and, with their sources already judged when the
+    plan was made, they are not searched again. A seeded match carries no matched name, so
+    it confirms only its own stop, never a new one with a similar name.
+    """
+    lookups, evidence = [], {}
+    for day in plan.get("days", []):
+        town = _day_town(day, prof)
+        for item in day.get("items", []):
+            if not _is_main_stop(item, prof, town):
+                continue
+            venue = item["venue"]
+            failed = bool(item.get("unconfirmed"))
+            lookups.append({"query": venue, "near": town, "name": "", "by": "saved",
+                            "status": "no_match" if failed else "match"})
+            if failed:
+                evidence.setdefault(_plain(venue), {"venue": venue, "town": town,
+                                                    "sources": []})
+    return lookups, evidence
 
 
 def _localise(tool, tool_input, prof):
@@ -1269,12 +1489,14 @@ def _flag_partial(plan, prof):
     return missing
 
 
-def _carry_unconfirmed(old_plan, new_plan, days=None):
+def _carry_unconfirmed(old_plan, new_plan, days=None, add_only=False):
     """Keep the unconfirmed mark on stops that come through a fix or an edit unchanged.
 
     Matched by venue, so an item the edit replaced does not inherit the mark of the one it
     replaced, and one the model rewrote around the same venue keeps it. `days` limits this to
     the days that were rebuilt; the others came through as they were, mark included.
+    `add_only` keeps marks the new plan already has — those a "continue" just found for the
+    stops it added.
     """
     marked = {_plain(i.get("venue")) for d in old_plan.get("days", [])
               for i in d.get("items", []) if i.get("unconfirmed") and i.get("venue")}
@@ -1287,7 +1509,11 @@ def _carry_unconfirmed(old_plan, new_plan, days=None):
             continue
         items = []
         for item in day.get("items", []):
-            item = {k: v for k, v in item.items() if k not in ("unconfirmed", "address_note")}
+            if not add_only:
+                item = {k: v for k, v in item.items()
+                        if k not in ("unconfirmed", "address_note")}
+            else:
+                item = dict(item)
             key = _plain(item.get("venue"))
             if item.get("venue") and key in marked:
                 item["unconfirmed"] = True
@@ -2047,32 +2273,85 @@ def _place_url(venue, destination):
     return "https://www.google.com/maps/search/?api=1&query=" + _map_query(venue, destination)
 
 
-def _leg_url(origin, destination, city):
+def _leg_url(origin, destination, city, origin_city=None):
     """Directions between two consecutive stops, for a transfer item.
 
     A transfer's own pin is useless — what the traveller needs is the way there from where
-    they just were. Built only when both ends are known venues.
+    they just were. Built only when both ends are known venues. `origin_city` is the town
+    the journey leaves from, when it is not the one it reaches (a train to Szentendre).
     """
     if not origin or not destination:
         return None
     return ("https://www.google.com/maps/dir/?api=1"
-            f"&origin={_map_query(origin, city)}&destination={_map_query(destination, city)}")
+            f"&origin={_map_query(origin, origin_city or city)}"
+            f"&destination={_map_query(destination, city)}")
+
+
+# Words that make an item a journey for _item_towns, broader than the transfer words: "return
+# to" and "back to" are left out of those so a stop is never linked as a route, but here they
+# only say which town the traveller is in afterwards.
+_JOURNEY_WORDS = re.compile(r"\b(return|returning|back|train|hév|hev|bus|ferry|boat|taxi|"
+                            r"transfer|travel|drive)\b", re.IGNORECASE)
+
+
+def _town_in(text, towns):
+    """Which of `towns` the text names, the first-named one when it names several; or None."""
+    have = places.tokens(text or "")
+    found = []
+    for name in towns:
+        need = places.tokens((name or "").split(",")[0])
+        if need and set(need) <= set(have):
+            found.append((have.index(need[0]), name))
+    return min(found)[1] if found else None
+
+
+def _item_towns(day, destination):
+    """(start, towns): the town a day starts in and the town the traveller is in after each
+    of its items, for their map links.
+
+    A day with no town of its own, or the destination's, is all in the destination. A day
+    in another town — a day trip — usually starts and ends at the base, so the day is walked:
+    a journey goes where its name says ("Train to Szentendre", "Return to Budapest") — live,
+    the planner gave trains their departure station as the venue, and the return its
+    "City Center" — and any other item whose venue names a town ("Szentendre Main Square")
+    puts the traveller there. The items after it are in that town. The day starts at the
+    base when the first item to name a town is a journey to the day's town. Live, linked in
+    the destination, "Open-Air Ethnographic Museum" on the Szentendre day became a search for
+    "... Budapest", which can open a different museum.
+    """
+    items = day.get("items", [])
+    town = (day.get("town") or "").strip()
+    if not town or _plain(town.split(",")[0]) == _plain(destination.split(",")[0]):
+        return destination, [destination] * len(items)
+    towns = (town, destination)
+
+    def journey(item):
+        name = item.get("name") or ""
+        return _is_transfer(name) or bool(_JOURNEY_WORDS.search(name))
+
+    def named(item):
+        name = item.get("name") or ""
+        if journey(item):
+            goes = _town_in(re.split(r"\bto\b", name, flags=re.IGNORECASE)[-1], towns)
+            if goes:
+                return goes
+        return _town_in(item.get("venue"), towns) or (_town_in(name, towns)
+                                                       if journey(item) else None)
+
+    first = next((it for it in items if named(it)), None)
+    start = (destination if first is not None and named(first) == town and journey(first)
+             else town)
+    here, out = start, []
+    for item in items:
+        here = named(item) or here
+        out.append(here)
+    return start, out
 
 
 # Items whose value is the journey rather than the place: they get a directions link from
-# where the traveller was, instead of a pin on where they end up.
-#
-# Narrowed deliberately. "back to", "return to" and "depart" also describe ordinary stops
-# ("head back to the square for dinner"), so they turned sightseeing into routes. What is
-# left names a mode of travel or an explicit transfer.
-_TRANSFER_HINTS = ("transfer", "travel to", "walk to", "tram to", "metro to", "train to",
-                   "bus to", "taxi to", "drive to", "ride to", "transit to", "journey to",
-                   "to the airport", "to airport", "to the station", "to the hotel")
-
-
-def _is_transfer(name):
-    n = (name or "").strip().lower()
-    return any(h in n for h in _TRANSFER_HINTS)
+# where the traveller was, instead of a pin on where they end up. The words are in audit,
+# which also needs them to tell a journey from a stop (fit_departure).
+_is_transfer = audit.is_transfer
 
 
 def _with_map_links(plan, destination, coords=None):
@@ -2094,7 +2373,8 @@ def _with_map_links(plan, destination, coords=None):
     for day in plan.get("days", []):
         items = []
         previous = ""          # the last venue the traveller was at, for transfer legs
-        for it in day.get("items", []):
+        here, towns = _item_towns(day, destination)
+        for it, town in zip(day.get("items", []), towns):
             new_it = {k: v for k, v in it.items() if k not in ("site_url", "route_url")}
             venue = _venue_of(it)
             # Backstop for the meal rule above. If the planner named a restaurant anyway, we
@@ -2114,11 +2394,17 @@ def _with_map_links(plan, destination, coords=None):
                 start = _CONTROL_CHARS.sub(" ", (it.get("venue_from") or "").strip()) or previous
                 # Both signals are required. The planner sets venue_from on ordinary stops
                 # too, so on its own it would turn museum visits into driving routes.
-                leg = (_leg_url(start, venue, destination)
+                # A place whose name carries its town ("Budapest Nyugati Station") is searched
+                # in that town, wherever the traveller is said to be.
+                ends_in = _town_in(venue, (day.get("town"), destination)) or town
+                leg = (_leg_url(start, venue, ends_in,
+                                origin_city=_town_in(start, (day.get("town"), destination))
+                                or here)
                        if (it.get("venue_from") and _is_transfer(it.get("name"))) else None)
-                new_it["map_url"] = leg or _place_url(venue, destination)
+                new_it["map_url"] = leg or _place_url(venue, ends_in)
                 new_it["is_leg"] = bool(leg)
                 previous = venue
+            here = town
             items.append(new_it)
         new_day = {**day, "items": items}
         out["days"].append(new_day)
@@ -2504,6 +2790,8 @@ def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=N
     # Every branch that shows an itinerary comes through here, so every one says when days
     # are missing — after a new plan, an edit, or a "continue".
     _flag_partial(plan, prof)
+    # And none offers a day trip it already schedules: an edit can make a day the trip.
+    _absorb_day_trip(plan, prof)
     warnings.extend(i for i in _open_issues(plan) if i not in warnings)
     notes = list(notes or [])
     notes.extend(t for t in _advice(plan) if t not in notes)
@@ -2542,7 +2830,9 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     so a later "continue" is a request to finish the job rather than a description of a new
     trip. One fix pass against the recorded list, then one review of the result: whatever is
     still outstanding is recorded again, so asking a second time makes further progress
-    instead of repeating this turn.
+    instead of repeating this turn. Stops the fix adds get the first run's checks before the
+    plan is saved: looked up on the map around their day's town, their opening hours checked
+    against the day they are on, and web sources put to the reviewer for any not confirmed.
 
     Returns (plan, response).
     """
@@ -2560,10 +2850,12 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     prices = _prices_for(prof)
     # The hours saved with the plan: the fix chooses a day the stop is open, and the result
     # is re-checked against them, as on the first run.
-    hours = plan.get("opening_hours") or {}
+    hours = dict(plan.get("opening_hours") or {})
     feedback = {"issues": outstanding, "fixes": []}
     if hours:
         feedback["opening_hours"] = _hours_for_fix(plan, prof, hours)
+    destination = prof.get("destination") or ""
+    extra = []          # this turn's own notes: the departure timing, stops left out as closed
     try:
         fixed = _plan(prof, steps, draft=plan, feedback=feedback,
                       run_id=run_id, deadline=deadline, prices=prices)
@@ -2573,6 +2865,18 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
         obs.log("resume_fix_failed", run_id=run_id)
         fixed, remaining, notes = plan, list(outstanding), []
     else:
+        # The checks the first run made, in its order, for what this fix changed. Observed:
+        # a fix replaced a museum's closing day with three stops in Szentendre, none looked
+        # up, so the open-air museum went onto a Monday with its hours never checked.
+        if plan.get("day_trip") and not fixed.get("day_trip"):
+            fixed["day_trip"] = plan["day_trip"]
+        _absorb_day_trip(fixed, prof)          # that day's stops are looked up around its town
+        # The stops the plan already had were checked when it was made: only new ones are
+        # looked up, and their hours join the saved ones for the checks below.
+        lookups, evidence = _saved_lookups(plan, prof)
+        _check_places(fixed, prof, lookups, evidence, hours, {}, run_id, deadline)
+        fixed = _move_closed_stops(fixed, prof, hours, extra)
+        fixed = _fit_departure(fixed, prof, extra)
         computed = _computed_defects(fixed, prof, hours)
         if _expired(deadline):
             remaining, notes = computed, []
@@ -2580,20 +2884,36 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
             try:
                 verdict = _reflect(prof, fixed, steps, run_id, found=computed,
                                    suspect=audit.check_costs(fixed, prof)
-                                   + audit.check_checkin(fixed, prof))
+                                   + audit.check_checkin(fixed, prof),
+                                   closures=_closure_candidates(fixed, evidence, set()))
                 remaining, notes = verdict["must_fix"], verdict["be_aware"]
+                gone = _verified_closures(verdict.get("closed"), evidence, destination)
+                if gone:
+                    fixed = _remove_closed(fixed, gone, destination)
+                    extra.extend(_closure_note(g) for g in gone)
+                    # No fix pass is left to fill the hole, so it is shipped as a defect.
+                    remaining = ([m for m in remaining if not _is_computed_defect(m)]
+                                 + _computed_defects(fixed, prof, hours))
             except Exception:
                 # A review that cannot finish must not take the corrected plan with it. The
                 # computed checks above cost nothing and already ran, so their findings still
                 # reach the traveller.
                 obs.log("resume_review_failed", run_id=run_id)
                 remaining, notes = computed, []
+        # New stops no lookup confirmed are marked; marks and address notes the plan already
+        # had stay on the stops they belong to.
+        fixed, _ = _mark_unconfirmed(fixed, lookups, prof, evidence)
+        fixed = _carry_unconfirmed(plan, fixed, add_only=True)
+        obs.log("resume_places_checked", run_id=run_id,
+                looked_up=[lk["query"] for lk in lookups if lk.get("by") == "check"],
+                unconfirmed=[lk["query"] for lk in lookups
+                             if lk.get("by") == "check" and lk["status"] != "match"])
 
-    fixed = _carry_unconfirmed(plan, fixed)
-    if plan.get("day_trip") and not fixed.get("day_trip"):
-        fixed["day_trip"] = plan["day_trip"]
-    if hours:
-        fixed["opening_hours"] = hours
+    saved_hours = _plan_hours(fixed, hours)
+    if saved_hours:
+        fixed["opening_hours"] = saved_hours
+    else:
+        fixed.pop("opening_hours", None)
     if remaining:
         fixed["open_issues"] = list(dict.fromkeys(remaining))
         warnings.extend(fixed["open_issues"])
@@ -2603,7 +2923,7 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     # no review (out of time, or it failed) the tips already saved still stand.
     if notes:
         fixed["advice"] = list(dict.fromkeys(notes))
-    response = _deliver(prof, fixed, steps, run_id, deadline, warnings, notes,
+    response = _deliver(prof, fixed, steps, run_id, deadline, warnings, list(notes) + extra,
                         coords=_safe_geocode(prof.get("destination", "")))
     return fixed, response
 
@@ -2789,6 +3109,9 @@ def _run_turn(user_prompt, steps, state=None):
     # review use the draft; stops still unconfirmed get web sources for the reviewer.
     evidence, judged, removed = {}, set(), []
     destination = prof.get("destination") or ""
+    # Before the lookups: a day trip the draft already schedules is not offered again, and
+    # that day's stops are looked up around its town.
+    _absorb_day_trip(draft, prof)
     _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id, deadline)
     draft = _check_day_trip(draft, prof, coords, run_id)
     day_trip = draft.get("day_trip")     # a fix rewrites the days, not this; see below
@@ -2817,6 +3140,11 @@ def _run_turn(user_prompt, steps, state=None):
             draft, legs_fixed = _apply_travel_times(draft, prof, coords_seen, run_id)
             if legs_fixed:
                 notes.append(f"Travel times for {legs_fixed} legs are measured, not estimated.")
+        # After the measured travel times, which can lengthen the airport transfer, and on
+        # every draft a fix returns: stops on a day they are closed are moved where the
+        # hours allow, then the last day is laid out back from the departure.
+        draft = _move_closed_stops(draft, prof, hours_seen, notes)
+        draft = _fit_departure(draft, prof, notes)
         found = _computed_defects(draft, prof, hours_seen)
         # Costs go down the weaker channel. Live prices were handed to the planner but
         # nothing proves it used them, and an item at EUR0 is the shape of having ignored
@@ -2918,15 +3246,21 @@ def _run_turn(user_prompt, steps, state=None):
         draft = _remove_closed(draft, removed, destination)
         if day_trip and not draft.get("day_trip"):
             draft = {**draft, "day_trip": day_trip}
+        # A fix that replaced a closed stop's day with the suggested trip has scheduled it.
+        if _absorb_day_trip(draft, prof):
+            day_trip = None
         _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id,
                       deadline)
 
+    # When time ran out straight after a fix, the loop did not reach these for its draft.
+    draft = _move_closed_stops(draft, prof, hours_seen, notes)
+    draft = _fit_departure(draft, prof, notes)
     # The plan as saved is what is checked, not a fix's account of it: one fix wrote
     # "rescheduled from Monday" in a note and left the visit on Monday. Each day, start time
     # and duration is checked again here. The last review has usually done this already,
     # but when time ran out straight after a fix nothing had, and whatever the fix left wrong
     # shipped without a warning.
-    missed = [d for d in _computed_defects(draft, prof, hours_seen) if d not in unresolved]
+    missed =[d for d in _computed_defects(draft, prof, hours_seen) if d not in unresolved]
     if missed:
         obs.log("defects_after_fix", run_id=run_id, defects=missed)
         _unfixed(missed)

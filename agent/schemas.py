@@ -430,6 +430,31 @@ def validate_draft_plan(obj):
     advice = [t for t in (clean_text(x) for x in _as_list(o.get("advice"))) if t]
     if advice:
         out["advice"] = advice
+    # One optional day trip, suggested beside the plan and not scheduled in it.
+    trip = as_obj(o.get("day_trip"))
+    town = clean_text(trip.get("town"))
+    if town:
+        stops = [s for s in (clean_venue(x) for x in _as_list(trip.get("stops"))) if s][:4]
+        entry = {"town": town, "note": clean_text(trip.get("note")), "stops": stops}
+        swap = _as_int(trip.get("instead_of_day"), 0)
+        if any(d["day"] == swap for d in days_out):
+            entry["instead_of_day"] = swap
+        unconfirmed = [s for s in (clean_venue(x) for x in _as_list(trip.get("unconfirmed")))
+                       if s in stops]
+        if unconfirmed:
+            entry["unconfirmed"] = unconfirmed
+        out["day_trip"] = entry
+    # Opening hours a confirmed map lookup returned for the plan's stops, by venue. Kept so an
+    # edit or a "continue" re-checks a stop's day and time against them, as the first run did:
+    # without them a stop moved onto its closing day passed, and one moved off it stayed
+    # flagged.
+    hours = {}
+    for venue, spec in as_obj(o.get("opening_hours")).items():
+        venue, spec = clean_venue(venue), clean_text(spec)
+        if venue and spec:
+            hours[venue] = spec
+    if hours:
+        out["opening_hours"] = hours
     # Requested days the itinerary has no plan for. Kept so a stored plan still says it is
     # partial when it is shown again.
     missing = sorted({n for n in (_as_int(x, 0) for x in _as_list(o.get("missing_days")))

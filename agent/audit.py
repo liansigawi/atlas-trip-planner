@@ -177,12 +177,16 @@ def missing_days(plan, profile=None):
 
 
 def _clock_in(text):
-    """Pull a clock time out of "20/8 18:30". None when there is no time of day."""
-    m = re.search(r"\b(\d{1,2})[:.](\d{2})\b", text or "")
-    if not m:
-        return None
-    h, mi = int(m.group(1)), int(m.group(2))
-    return h * 60 + mi if 0 <= h < 24 and 0 <= mi < 60 else None
+    """Pull a clock time out of "20/8 18:30" or "December 23 2:00 p.m.". None when there is
+    no time of day.
+
+    Observed: intake wrote a 14:00 flight as "December 23 2:00 p.m.", the a.m./p.m. was
+    ignored, and the traveller was told the last day ran "past the 02:00 departure" — while
+    a real problem, a taxi leaving at 12:00, went unreported. dates.clock reads a.m./p.m.
+    and does not take "17.12.2027" for 17:12.
+    """
+    from . import dates
+    return dates.clock(text)
 
 
 def _check_trip_anchors(plan, profile):
@@ -238,24 +242,131 @@ def _parse_osm_hours(spec):
     return out or None
 
 
-def check_opening_hours(plan, hours_by_venue):
+# Hotels check guests in mid-afternoon. Earlier than this, a "check-in" is an assumption.
+_CHECKIN_FROM_MIN = 14 * 60
+_CHECKIN_WORDS = re.compile(r"\bcheck[\s-]?in\b", re.IGNORECASE)
+_EARLY_ARRANGED = re.compile(r"early\s+check[\s-]?in", re.IGNORECASE)
+
+
+def check_checkin(plan, profile=None):
+    """Questions for the reviewer about a hotel check-in planned before mid-afternoon.
+
+    Observed: a flight landing at 08:00 became "Check-in and rest at accommodation, 10:00".
+    Not a defect — the traveller may have arranged it — so this goes down the weaker
+    channel, as a question, and not at all when they said early check-in is arranged.
+    """
+    details = " ".join((profile or {}).get("details") or [])
+    if _EARLY_ARRANGED.search(details):
+        return []
+    out = []
+    for day in plan.get("days", []):
+        for it in day.get("items", []):
+            start = _minutes(it.get("time"))
+            if start is not None and start < _CHECKIN_FROM_MIN \
+                    and _CHECKIN_WORDS.search(it.get("name") or ""):
+                out.append(f"Day {day.get('day')}: '{it.get('name')}' at {_hhmm(start)} assumes "
+                           "an early check-in. Hotels usually check guests in from 14:00-15:00; "
+                           "unless the traveller arranged it, make this a luggage drop.")
+    return out
+
+
+_WEEKDAY_CODES = ("mo", "tu", "we", "th", "fr", "sa", "su")
+_WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_DAY_CODE = r"(?:mo|tu|we|th|fr|sa|su)"
+_DAY_SELECTOR = re.compile(r"^(" + _DAY_CODE + r"(?:\s*-\s*" + _DAY_CODE + r")?(?:\s*,\s*"
+                           + _DAY_CODE + r"(?:\s*-\s*" + _DAY_CODE + r")?)*)\s+(.+)$")
+_TIMES_ONLY = re.compile(r"^[\d:\-,\s]+$")
+
+
+def _weekdays(selector):
+    """{0..6} for an OSM day selector like "mo-fr", "sa,su", "fr-mo" (wraps)."""
+    out = set()
+    for part in selector.split(","):
+        ends = [_WEEKDAY_CODES.index(x.strip()) for x in part.split("-")]
+        first, last = ends[0], ends[-1]
+        out.update(range(first, last + 1) if first <= last
+                   else list(range(first, 7)) + list(range(last + 1)))
+    return out
+
+
+def hours_on(spec, weekday):
+    """(open, close) spans on a weekday (0 = Monday); [] when the spec says it is closed
+    that day; None when the spec is beyond simple reading — callers then fall back to the
+    weekday-blind check rather than guess.
+
+    "Mo-Fr 06:00-18:00; Sa 06:00-16:00; Su 10:00-16:00" on a Saturday is 06:00-16:00. Later
+    rules override earlier ones, as in OpenStreetMap. Public-holiday rules ("PH off") are
+    skipped: the dates checked here are not known to be holidays. Month or date rules
+    ("Dec 24 off") make the whole spec unreadable.
+    """
+    s = (spec or "").strip().lower()
+    if not s:
+        return None
+    if "24/7" in s:
+        return [(0, 24 * 60)]
+    found = None
+    for rule in (r.strip() for r in s.split(";")):
+        if not rule or rule.startswith("ph"):
+            continue
+        m = _DAY_SELECTOR.match(rule)
+        if m:
+            days, times = _weekdays(m.group(1)), m.group(2).strip()
+        elif _TIMES_ONLY.match(rule):
+            days, times = set(range(7)), rule
+        else:
+            return None
+        if weekday not in days:
+            continue
+        if times in ("off", "closed"):
+            found = []
+            continue
+        spans = _parse_osm_hours(times)
+        if not spans or not _TIMES_ONLY.match(times):
+            return None
+        found = spans
+    return found if found is not None else []
+
+
+def check_opening_hours(plan, hours_by_venue, profile=None):
     """Flag items scheduled outside hours a real lookup actually returned.
 
     `hours_by_venue` holds only venues we have hours for. Anything absent is unknown and is
     not checked: the point is to use facts we have, not to invent the ones we lack.
+
+    When the trip's dates are known, each day is checked against its own weekday's hours.
+    Without them any of the week's hours would do, which is how a Saturday visit to a
+    market running to 16:30 passed — it would have fitted a weekday.
     """
+    from . import dates
     problems = []
+    on = dates.day_dates(profile) if profile else {}
     lookup = {k.strip().lower(): v for k, v in (hours_by_venue or {}).items() if v}
     for day in plan.get("days", []):
+        n = day.get("day")
+        weekday = on[n].weekday() if n in on else None
         for it in day.get("items", []):
             spec = lookup.get((it.get("venue") or "").strip().lower())
-            spans = _parse_osm_hours(spec) if spec else None
             start = _minutes(it.get("time"))
-            if not spans or start is None:
+            if not spec or start is None:
                 continue
             end = start + max(0, int(it.get("duration_min") or 0))
-            if not any(o <= start and end <= c for o, c in spans):
-                problems.append(f"Day {day.get('day')}: '{it.get('name')}' is "
+            spans = hours_on(spec, weekday) if weekday is not None else None
+            if spans == []:
+                name = _WEEKDAY_NAMES[weekday]
+                problems.append(f"Day {n}: on {name}, '{it.get('name')}' is scheduled but "
+                                f"{it.get('venue')} is closed on {name}s ({spec}).")
+                continue
+            if spans is not None:
+                if not any(o <= start and end <= c for o, c in spans):
+                    hours = ", ".join(f"{_hhmm(o)}-{_hhmm(c)}" for o, c in spans)
+                    name = _WEEKDAY_NAMES[weekday]
+                    problems.append(f"Day {n}: on {name}, '{it.get('name')}' is "
+                                    f"{_hhmm(start)}-{_hhmm(end)} but {it.get('venue')} is "
+                                    f"open {hours} on {name}s.")
+                continue
+            spans = _parse_osm_hours(spec)
+            if spans and not any(o <= start and end <= c for o, c in spans):
+                problems.append(f"Day {n}: '{it.get('name')}' is "
                                 f"{_hhmm(start)}-{_hhmm(end)} but {it.get('venue')} "
                                 f"opens {spec}.")
     return problems

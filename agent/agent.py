@@ -51,7 +51,7 @@ from .llm import (chat, is_timeout, parse_json, set_wall as llm_set_wall,
                   wall_exceeded, ConfigError)
 from .tools import (run_tool, route_matrix, ToolError, TOOL_CATALOG, geocode_place,
                     places_at, venue_status_sources)
-from . import audit, places, schemas, obs, usage
+from . import audit, dates, places, schemas, obs, usage
 from .usage import CallLimitExceeded
 
 # The planner is bounded by both a step count and a clock, whichever binds first.
@@ -289,7 +289,7 @@ def _profile(conversation, has_plan=False):
         )
     msgs = [{"role": "system", "content": sys}, {"role": "user", "content": conversation}]
     obj = schemas.as_obj(_chat_json(msgs, temperature=0.2, max_tokens=700))
-    profile = schemas.as_obj(obj.get("profile"))
+    profile = _days_from_dates(schemas.as_obj(obj.get("profile")))
     q = obj.get("question")
     intent = schemas._as_str(obj.get("intent")).strip().lower()
     missing = schemas.missing_required(profile)
@@ -310,6 +310,26 @@ def _profile(conversation, has_plan=False):
         # the cheap, reversible option, where guessing "replace" would silently discard it.
         "intent": intent if intent in INTENTS else "revise",
     }
+
+
+def _days_from_dates(profile):
+    """The profile with `days` counted from the stated dates, when they pin the trip down.
+
+    Observed: "we land December 17 and fly home December 23" was recorded as 6 days — the
+    model subtracted the dates — so the itinerary had six days for a seven-day trip, and the
+    day-count check, comparing against that 6, passed it. When both ends are dated, the
+    calendar decides, arrival and departure days included, and the confirmation card says
+    so. A traveller who gave dates but no number of days is not asked for one.
+    """
+    n = dates.span_days(profile)
+    if not n or not schemas.DAYS_MIN <= n <= schemas.DAYS_MAX \
+            or schemas._as_int(profile.get("days"), 0) == n:
+        return profile
+    first, last = dates.trip_span(profile)
+    note = (f"{dates.short(first)} to {dates.short(last)} is {n} days, counting the arrival "
+            "and departure days.")
+    earlier = [a for a in schemas._as_list(profile.get("assumptions")) if a != note]
+    return {**profile, "days": n, "assumptions": earlier + [note]}
 
 
 # Short, unambiguous agreements only. Anything longer or hedged ("yes but make it cheaper")
@@ -658,7 +678,48 @@ def _is_computed_defect(text):
 def _computed_defects(plan, prof, hours_seen=None):
     """Every defect code can prove: timing, the days asked for, and hours a lookup returned."""
     return (audit.check_schedule(plan, prof) + audit.check_days(plan, prof)
-            + audit.check_opening_hours(plan, hours_seen))
+            + audit.check_opening_hours(plan, hours_seen, prof))
+
+
+def _plan_hours(plan, hours_seen):
+    """The looked-up opening hours of the stops in `plan`, keyed by each item's venue."""
+    lookup = {k.strip().lower(): v for k, v in (hours_seen or {}).items() if v}
+    out = {}
+    for day in plan.get("days", []):
+        for it in day.get("items", []):
+            venue = (it.get("venue") or "").strip()
+            spec = lookup.get(venue.lower())
+            if spec and venue not in out:
+                out[venue] = spec
+    return out
+
+
+def _hours_for_fix(plan, prof, hours_seen):
+    """The opening hours already found for the plan's stops, as the fix pass is given them:
+    each stop's hours and, when the dates are known, its hours on each day of the trip.
+
+    Observed: told "House of Terror is closed on Mondays (Tu-Su 10:00-18:00)", the fix wrote
+    "rescheduled from Monday" in the note and left the visit on Monday; in another run it
+    swapped one museum closed on Mondays for another. With the hours by trip day in front of
+    it, finding a day the stop is open, or an alternative, is reading rather than weekday
+    arithmetic it does unreliably.
+    """
+    on = dates.day_dates(prof)
+    out = []
+    for venue, spec in _plan_hours(plan, hours_seen).items():
+        entry = {"venue": venue, "hours": spec}
+        by_day = {}
+        for n, date in sorted(on.items()):
+            spans = audit.hours_on(spec, date.weekday())
+            if spans is None:          # beyond simple reading: the raw hours only
+                by_day = {}
+                break
+            by_day[str(n)] = (", ".join(f"{audit._hhmm(o)}-{audit._hhmm(c)}" for o, c in spans)
+                              or "closed")
+        if by_day:
+            entry["by_trip_day"] = by_day
+        out.append(entry)
+    return out
 
 
 def _localise(tool, tool_input, prof):
@@ -918,6 +979,47 @@ def _check_places(plan, prof, lookups, evidence, hours_seen=None, coords_seen=No
             at_address={evidence[k]["venue"]: evidence[k]["address"] for k in retried
                         if evidence[k].get("address")},
             seconds=round(time.monotonic() - started, 1))
+
+
+# A suggested day trip farther than this from the destination is not a day trip.
+DAY_TRIP_MAX_KM = int(os.environ.get("DAY_TRIP_MAX_KM", "300"))
+
+
+def _check_day_trip(plan, prof, city_coords=None, run_id=None):
+    """Check the planner's optional day trip, or drop it.
+
+    Dropped when its town cannot be found, is the destination itself, or is too far for a
+    day. Its stops are looked up around that town — the trip's own location, not the
+    destination's — and any that no lookup confirms are listed as unconfirmed.
+    """
+    trip = plan.get("day_trip")
+    if not trip:
+        return plan
+    rest = {k: v for k, v in plan.items() if k != "day_trip"}
+    town = trip["town"]
+    where = _safe_geocode(town)
+    reason = None
+    if not where:
+        reason = "town not found"
+    elif _plain(town.split(",")[0]) == _plain((prof.get("destination") or "").split(",")[0]):
+        reason = "the destination itself"
+    elif city_coords and audit.km_between(float(city_coords["lat"]), float(city_coords["lon"]),
+                                          float(where["lat"]), float(where["lon"])) \
+            > DAY_TRIP_MAX_KM:
+        reason = f"more than {DAY_TRIP_MAX_KM} km away"
+    if reason:
+        obs.log("day_trip_dropped", run_id=run_id, town=town, reason=reason)
+        return rest
+    stops = trip.get("stops") or []
+    results = _in_parallel([lambda s=s: run_tool("maps_tool", {"query": s, "near": town})
+                            for s in stops], PLACE_CHECK_SECONDS)
+    unconfirmed = [s for s, r in zip(stops, results)
+                   if not isinstance(r, dict) or r.get("status") != "match"]
+    obs.log("day_trip_checked", run_id=run_id, town=town, stops=stops, unconfirmed=unconfirmed)
+    checked = {k: v for k, v in trip.items() if k != "unconfirmed"}
+    if unconfirmed:
+        checked["unconfirmed"] = unconfirmed
+    return {**rest, "day_trip": checked}
 
 
 def _retry_local_names(evidence, keys, lookups, hours_seen, coords_seen, left):
@@ -1253,6 +1355,64 @@ def _forecast_for(prof, coords):
 MAX_VENUE_KM = int(os.environ.get("MAX_VENUE_KM", "150"))
 
 
+# Trips this long get one optional day trip suggested alongside the plan.
+DAY_TRIP_MIN_DAYS = 5
+
+
+def _dates_line(prof):
+    """'Dates: Day 1 = Friday 17 December 2027; ...', or '' when the dates are not known."""
+    on = dates.day_dates(prof)
+    if not on:
+        return ""
+    return "Dates: " + "; ".join(f"Day {n} = {dates.long(d)}" for n, d in sorted(on.items()))
+
+
+def _trip_context(prof):
+    """What the planner needs that the profile states only implicitly. Goes in the user
+    message, and only when it applies, so a trip without dates or an early arrival costs
+    nothing extra.
+
+      * The date of each day: weekly closing days and holiday hours depend on it. Without
+        it, a Saturday visit to a market that closes at 16:00 on Saturdays looked fine.
+      * A morning arrival: the planner wrote "check in at 10:00" for a flight landing at
+        08:00. Hotels check guests in mid-afternoon.
+
+    The optional day trip for a long trip is asked for separately (_day_trip_request).
+    """
+    out = []
+    line = _dates_line(prof)
+    if line:
+        out.append(line + ". Use them for weekly closing days, opening hours and holidays.")
+    arrival = dates.clock(prof.get("start_time"))
+    if arrival is not None and arrival < 12 * 60:
+        start = prof.get("start_point") or ""
+        landing = "airport" in start.lower()
+        # Live, "allow an hour after landing before the transfer" produced a day 1 that
+        # began at the hotel and had no transfer at all, so the transfer is asked for.
+        out.append(
+            (f"Day 1 begins at {start} at {audit._hhmm(arrival)}. Make the transfer from there "
+             "its own first item" if start else f"Arrival is at {audit._hhmm(arrival)}.")
+            + (", starting about an hour after landing (passport control and bags)."
+               if landing else "." if start else "")
+            + " Hotel check-in is usually mid-afternoon: before then plan a luggage drop at "
+              "the lodging, not a check-in, unless details say early check-in is arranged.")
+    return "".join(f"\n\n{x}" for x in out)
+
+
+def _day_trip_request(prof):
+    """The ask for one optional day trip on a long trip, or ''. Put last in the planner's
+    message: live, placed among the other context, it was ignored."""
+    days = int(prof.get("days") or 0)
+    if days < DAY_TRIP_MIN_DAYS:
+        return ""
+    return (f"\n\nThis trip has {days} days. Your final draft_plan must ALSO include ONE "
+            f"optional day trip from {prof.get('destination') or 'the destination'} that "
+            'suits the traveller: "day_trip":{"town":"...","instead_of_day":<a day number it '
+            'could replace>,"stops":["<searchable place names there>"],"note":"<what to do '
+            'there, and how to get there with the travel time and cost>"}. Do not schedule it '
+            "in the days unless the traveller asked for one.")
+
+
 def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
           forecast=None, prices=None, hours_seen=None, coords_seen=None, city_coords=None,
           lookups=None):
@@ -1264,7 +1424,7 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
         '  {"thought":"...","tool":"<tool_name>","tool_input":{...}}\n'
         '  {"thought":"...","done":true,"draft_plan":{"days":[{"day":1,"title":"...","town":"",'
         '"items":[{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
-        '"cost_eur":0,"note":"..."}]}],"total_cost_eur":0}}\n\n'
+        '"cost_eur":0,"note":"..."}]}],"total_cost_eur":0,"day_trip":{...}}}\n\n'
         'FIELDS\n'
         '- venue: the exact searchable name of the place ("Charles Bridge", "Karlstejn '
         'Castle"). No descriptions, no "or similar". Empty only when the item happens '
@@ -1302,13 +1462,15 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
         "choose\" priced at 0 is not a plan; a train or taxi to an airport always costs "
         "something.\n"
         "- Note anything needing advance booking or timed entry.\n"
-        "- town: the day's town (a day trip's town); use it as maps_tool near. A match "
+        "- town: the day's town; use it as maps_tool near. A match "
         "confirms place and location only. Act on a no_match as it says; omit a place a "
         "reliable source says closed or changed use. open_hours null = unknown: say "
         "\"check opening hours before you go\"; never mention tools or lookups.\n"
         "Costs are per person. Keep the plan realistic for the stated budget and pace.\n"
     )
     user = "Traveller profile:\n" + json.dumps(schemas.compact_profile(prof), ensure_ascii=False)
+    user += _trip_context(prof)
+    day_trip_ask = "" if feedback else _day_trip_request(prof)
     if prices:
         # Inlined as prose, not as {"summary": ..., "sources": [...]}. Handed the JSON, the
         # planner wrote our key names into traveller-facing notes — "~EUR18 (source summary)"
@@ -1323,10 +1485,20 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
         # an LLM round trip spent deciding to ask for it.
         user += ("\n\nForecast for the destination (use it — put outdoor days on the dry ones):\n"
                  + json.dumps(forecast, ensure_ascii=False))
+    user += day_trip_ask
     if feedback:
         user += ("\n\nFix the plan below against the listed defects. Do NOT look anything up — "
                  "everything you need is already here. Change only what the defects require "
                  "and return the corrected draft_plan.")
+        if feedback.get("opening_hours"):
+            user += (" opening_hours lists the hours already found for stops in the plan; "
+                     "by_trip_day gives each one's hours on each day of the trip. For a stop "
+                     "closed or outside its hours on its day, choose what suits the traveller: "
+                     "move it to a day and time it is open (swapping with something on that "
+                     "day if needed), or replace it with a similar place open then. Make the "
+                     "change in the item's day, time and duration_min: those are re-checked "
+                     "against the hours, the note is not. Notes describe the trip, never your "
+                     "changes (no \"moved from Monday\").")
         user += "\n\nDefects to fix:\n" + json.dumps(feedback, ensure_ascii=False)
         if draft:
             user += "\n\nCurrent plan:\n" + json.dumps(draft, ensure_ascii=False)
@@ -1459,6 +1631,8 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
                 tail = ("\nTime is nearly up: stop looking things up and return your "
                         "draft_plan now, covering every day, using what you already know.")
                 obs.log("research_low_water", run_id=run_id, left=left)
+        if day_trip_ask:
+            tail += " The final draft_plan must include day_trip."
         msgs.append({"role": "assistant", "content": json.dumps(turn, ensure_ascii=False) if turn is not None else "{}"})
         msgs.append({"role": "user", "content": "Observation: " + obs_json + tail})
 
@@ -1467,7 +1641,8 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
     # call is what turns the research into an itinerary. The wall truncates it, so it cannot
     # overrun; if there is genuinely no time it fails and the salvage path takes over.
     msgs.append({"role": "user",
-                 "content": 'Stop now. Return ONLY {"thought":"...","done":true,"draft_plan":{...}}.'})
+                 "content": 'Stop now. Return ONLY {"thought":"...","done":true,"draft_plan":{...}}.'
+                            + (" Include day_trip in the draft_plan." if day_trip_ask else "")})
     try:
         turn = _chat_json(msgs, temperature=0.2, max_tokens=plan_tokens)  # see the loop call
     except Exception as e:
@@ -1527,6 +1702,12 @@ def _apply_patch(plan, patch):
     # about activities on the days this patch changed.
     if base.get("advice"):
         out["advice"] = base["advice"]
+    # The optional day trip is not part of any day, so a day's edit leaves it as it was.
+    if base.get("day_trip"):
+        out["day_trip"] = base["day_trip"]
+    # Facts about places, not about days: a stop moved by the edit is checked against them.
+    if base.get("opening_hours"):
+        out["opening_hours"] = base["opening_hours"]
     # A stop the planner could not confirm is no more confirmed for having been edited
     # around. Recomputed by venue on the changed days, whatever the editor copied.
     return _carry_unconfirmed(base, out, days=set(changed)), sorted(changed)
@@ -1750,6 +1931,11 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None, closures
     )
     user = ("Profile:\n" + json.dumps(schemas.compact_profile(prof), ensure_ascii=False) +
             "\n\nDraft:\n" + json.dumps(draft, ensure_ascii=False))
+    line = _dates_line(prof)
+    if line:
+        # With dates, a weekly closing day is no longer advisory: it is a fact about the plan.
+        user += (f"\n\n{line}. These are the trip's actual dates: a stop scheduled on a day or "
+                 "at an hour it is closed is a must_fix, not a be_aware.")
     if found:
         # Arithmetic and looked-up facts, computed deterministically. Handing these over
         # means the critic does not have to re-derive clock sums it checks unreliably, and
@@ -1959,10 +2145,12 @@ def _render_plan(prof, plan, coords=None):
         # Said under the title, before any day, so a partial plan cannot be read as whole.
         verb = "is" if len(missing) == 1 else "are"
         out += [f"**Partial itinerary — {_days_phrase(missing)} {verb} missing.**", ""]
+    on = dates.day_dates(prof)       # day number -> calendar date, when the dates are known
     for day in plan.get("days", []):
         items = day.get("items", [])
         title = f" — {day['title']}" if day.get("title") else ""
-        out.append(f"## Day {day.get('day', '')}{title}")
+        when = f" ({dates.short(on[day['day']])})" if day.get("day") in on else ""
+        out.append(f"## Day {day.get('day', '')}{when}{title}")
         for it in items:
             name = it.get("name") or "Activity"
             link = f"[{name}]({it['map_url']})" if it.get("map_url") else name
@@ -1995,7 +2183,29 @@ def _render_plan(prof, plan, coords=None):
                    for d in plan.get("days", []) for i in d.get("items", []))
     out.append("_Costs were not worked out for this itinerary._" if unpriced
                else f"**Total: €{plan.get('total_cost_eur', 0)} per person**")
+    out += _day_trip_lines(plan.get("day_trip"), on)
     return _escape_tildes("\n".join(out))
+
+
+def _day_trip_lines(trip, on):
+    """The optional day trip, after the total: suggested, not part of the plan or its cost.
+    Its stops link to the map around its own town."""
+    if not trip or not trip.get("town"):
+        return []
+    town, swap = trip["town"], trip.get("instead_of_day")
+    when = f" ({dates.short(on[swap])})" if swap in on else ""
+    lead = (f"_Not in the plan above: it could replace day {swap}{when}, if you'd like a "
+            "change of scene._" if swap else
+            "_Not in the plan above: an option if you'd like a change of scene._")
+    lines = ["", f"## Optional day trip — {town}", lead]
+    if trip.get("note"):
+        lines += ["", trip["note"]]
+    if trip.get("stops"):
+        lines.append("")
+    for stop in trip.get("stops", []):
+        flag = " — _not confirmed on the map_" if stop in trip.get("unconfirmed", []) else ""
+        lines.append(f"- [{stop}]({_place_url(stop, town)}){flag}")
+    return lines
 
 
 # Markdown needs a blank line between list items for them to render as separate blocks. The
@@ -2254,14 +2464,16 @@ def _reverify_open_issues(old_plan, new_plan, prof):
     """Carry a plan's open issues through an edit, re-checking the ones code can check.
 
     A schedule defect is arithmetic over the plan, so after an edit it is recomputed: one
-    the edit fixed is dropped and one the edit introduced is added. Everything else — the
-    critic's judgements, opening-hours clashes found with hours this turn did not look up —
-    cannot be re-checked here and is kept as written. An edit to day 2 therefore never
+    the edit fixed is dropped and one the edit introduced is added. So is an opening-hours
+    clash, against the hours saved with the plan. Everything else — the critic's judgements,
+    clashes with hours not saved — cannot be re-checked here and is kept as written. An edit to day 2 therefore never
     clears a warning about day 1. It used to: the revision showed none of the plan's open
     issues, so a gap still in the saved itinerary vanished from the screen.
     """
-    before = set(_computed_defects(old_plan, prof))
-    after = _computed_defects(new_plan, prof)
+    # The opening hours saved with the plan make its opening-hours clashes recomputable too.
+    hours = schemas.as_obj(old_plan).get("opening_hours")
+    before = set(_computed_defects(old_plan, prof, hours))
+    after = _computed_defects(new_plan, prof, hours)
     kept = [i for i in _open_issues(old_plan) if i not in before or i in after]
     added = [d for d in after if d not in before]
     issues = list(dict.fromkeys(kept + added))
@@ -2346,8 +2558,14 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     # correction made from model memory is years out of date; this is one HTTP call and no
     # extra model turn. It degrades to None, exactly as it does on the planning path.
     prices = _prices_for(prof)
+    # The hours saved with the plan: the fix chooses a day the stop is open, and the result
+    # is re-checked against them, as on the first run.
+    hours = plan.get("opening_hours") or {}
+    feedback = {"issues": outstanding, "fixes": []}
+    if hours:
+        feedback["opening_hours"] = _hours_for_fix(plan, prof, hours)
     try:
-        fixed = _plan(prof, steps, draft=plan, feedback={"issues": outstanding, "fixes": []},
+        fixed = _plan(prof, steps, draft=plan, feedback=feedback,
                       run_id=run_id, deadline=deadline, prices=prices)
     except Exception:
         # Keep the itinerary the traveller already has rather than losing the turn to a
@@ -2355,13 +2573,14 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
         obs.log("resume_fix_failed", run_id=run_id)
         fixed, remaining, notes = plan, list(outstanding), []
     else:
-        computed = _computed_defects(fixed, prof)
+        computed = _computed_defects(fixed, prof, hours)
         if _expired(deadline):
             remaining, notes = computed, []
         else:
             try:
                 verdict = _reflect(prof, fixed, steps, run_id, found=computed,
-                                   suspect=audit.check_costs(fixed, prof))
+                                   suspect=audit.check_costs(fixed, prof)
+                                   + audit.check_checkin(fixed, prof))
                 remaining, notes = verdict["must_fix"], verdict["be_aware"]
             except Exception:
                 # A review that cannot finish must not take the corrected plan with it. The
@@ -2371,6 +2590,10 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
                 remaining, notes = computed, []
 
     fixed = _carry_unconfirmed(plan, fixed)
+    if plan.get("day_trip") and not fixed.get("day_trip"):
+        fixed["day_trip"] = plan["day_trip"]
+    if hours:
+        fixed["opening_hours"] = hours
     if remaining:
         fixed["open_issues"] = list(dict.fromkeys(remaining))
         warnings.extend(fixed["open_issues"])
@@ -2567,8 +2790,10 @@ def _run_turn(user_prompt, steps, state=None):
     evidence, judged, removed = {}, set(), []
     destination = prof.get("destination") or ""
     _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id, deadline)
-    notes = []          # advisory travel tips; shown apart from the defect warnings
-    tips = []           # the critic's share of `notes`, saved with the plan as `advice`
+    draft = _check_day_trip(draft, prof, coords, run_id)
+    day_trip = draft.get("day_trip")     # a fix rewrites the days, not this; see below
+    notes = []          # this turn's own notes (measured legs, stops left out as closed)
+    tips = []           # the latest review's travel tips, saved with the plan as `advice`
     unresolved = []     # defects being shipped rather than fixed; see _unfixed() below
 
     def _unfixed(defects):
@@ -2598,7 +2823,7 @@ def _run_turn(user_prompt, steps, state=None):
         # them — it is also the shape of a genuinely free one, which is why this is put to
         # the critic rather than counted as a defect. If it were counted as one, an
         # itinerary would be sent back for a fix over a breakfast the hotel includes.
-        suspect = audit.check_costs(draft, prof)
+        suspect = audit.check_costs(draft, prof) + audit.check_checkin(draft, prof)
         # The review is optional; writing the plan up is not. With little time left, skipping
         # it leaves the formatter enough to work with — a good plan reviewed by nobody beats
         # a reviewed plan nobody can read.
@@ -2634,8 +2859,12 @@ def _run_turn(user_prompt, steps, state=None):
                                  if d not in v["must_fix"])
             if v["must_fix"]:
                 v["verdict"] = "FAIL"
-        notes.extend(v["be_aware"])   # kept even on PASS — these are useful, not failures
-        tips.extend(v["be_aware"])
+        # Kept even on PASS: these are useful, not failures. Each review reads the whole
+        # current plan, so its tips replace the last review's rather than adding to them —
+        # adding them up showed the traveller "Dress warmly…" and the taxi advice twice.
+        # A review with nothing to add leaves the earlier tips in place.
+        if v["be_aware"]:
+            tips = list(v["be_aware"])
         if v["verdict"] == "PASS":
             break
         # Only the clock stops a fix. Reserving room for a whole fresh plan plus another
@@ -2671,6 +2900,9 @@ def _run_turn(user_prompt, steps, state=None):
         feedback = {"issues": v["must_fix"], "fixes": v["fixes"]}
         if removed:
             feedback["closed_do_not_add_back"] = [g["venue"] for g in removed]
+        hours = _hours_for_fix(previous_draft, prof, hours_seen)
+        if hours:
+            feedback["opening_hours"] = hours
         try:
             draft = _plan(prof, steps, draft=previous_draft, feedback=feedback,
                           run_id=run_id, deadline=deadline, forecast=forecast,
@@ -2684,9 +2916,20 @@ def _run_turn(user_prompt, steps, state=None):
         # A fix may bring a closed stop back or add new ones: the first is undone whatever
         # the planner wrote, the second are looked up like the first draft's.
         draft = _remove_closed(draft, removed, destination)
+        if day_trip and not draft.get("day_trip"):
+            draft = {**draft, "day_trip": day_trip}
         _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id,
                       deadline)
 
+    # The plan as saved is what is checked, not a fix's account of it: one fix wrote
+    # "rescheduled from Monday" in a note and left the visit on Monday. Each day, start time
+    # and duration is checked again here. The last review has usually done this already,
+    # but when time ran out straight after a fix nothing had, and whatever the fix left wrong
+    # shipped without a warning.
+    missed = [d for d in _computed_defects(draft, prof, hours_seen) if d not in unresolved]
+    if missed:
+        obs.log("defects_after_fix", run_id=run_id, defects=missed)
+        _unfixed(missed)
     # Recorded on the plan, not just announced in the reply. The caveat above the itinerary
     # tells the traveller what is still wrong; this is what lets them then say "continue"
     # and have the agent act on it, and it survives being stored and reloaded.
@@ -2702,6 +2945,10 @@ def _run_turn(user_prompt, steps, state=None):
     # line is left out: it describes this turn's measurement, not the trip.
     if tips:
         draft["advice"] = list(dict.fromkeys(tips))
+    # Saved so an edit or a "continue" can re-check the stops' days and times against them.
+    hours = _plan_hours(draft, hours_seen)
+    if hours:
+        draft["opening_hours"] = hours
     # After the last fix, so the marks describe the plan that is delivered and saved.
     draft, unconfirmed = _mark_unconfirmed(draft, lookups, prof, evidence)
     obs.log("places_checked", run_id=run_id, lookups=len(lookups),

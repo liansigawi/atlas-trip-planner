@@ -424,6 +424,12 @@ def judge(hit, query, town="", centre=None, towns=()):
         # A shop is not a market either: "Mega Market ruházat" is a clothes shop.
         if category.startswith("commercial") and not category.startswith(_MARKET_CATEGORIES):
             problems.append("a shop")
+        # The same, from the name, for records with no category: live, "Central Market Hall
+        # Zen Hostel" confirmed Central Market Hall, and the market's hours were never checked.
+        named_kinds = {k for k in (kind_of(t) for t in tokens(name)) if k}
+        for kind, label in (("lodging", "a hotel"), ("food", "a restaurant or bar")):
+            if kind in named_kinds and kind not in required:
+                problems.append(label)
     named = _name_problem(query, name, towns, _category_kinds(category))
     if named:
         problems.append(named)

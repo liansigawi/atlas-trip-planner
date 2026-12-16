@@ -1,0 +1,850 @@
+{
+ "_about": "Geoapify geocode/search results captured live on 2026-12-16 for the Budapest run. '*_today' is the request maps_tool sent before the lookup fix: '<venue> Budapest', no location filter, limit 2. '*_around_<town>' is the request it sends now: the venue name only, restricted to 30 km around the town (15 km for Eger), limit 5. Response fields the app does not read are dropped. Town coordinates are Open-Meteo's.",
+ "towns": {
+  "Budapest": {
+   "lat": 47.49835,
+   "lon": 19.04045,
+   "name": "Budapest",
+   "country": "Hungary"
+  },
+  "Eger": {
+   "lat": 47.90265,
+   "lon": 20.37329,
+   "name": "Eger",
+   "country": "Hungary"
+  }
+ },
+ "results": {
+  "hold_today": [
+   {
+    "name": "Market St",
+    "address_line1": "Market St",
+    "formatted": "Market St, 8 Market Street, Napier South, Napier 4110, New Zealand",
+    "city": "Napier",
+    "county": "Napier",
+    "country_code": "nz",
+    "lat": -39.4899655,
+    "lon": 176.9177576,
+    "result_type": "amenity",
+    "category": "catering.pub",
+    "rank": {
+     "importance": 5.955062180509678e-05,
+     "popularity": 0.9820598693123583,
+     "confidence": 0.1575,
+     "confidence_city_level": 0.25,
+     "match_type": "full_match"
+    },
+    "place_id": "51f9b42f455e1d6640598a558330b7be43c0f00103f9018b494e3701000000c002019203094d61726b6574205374e203236f70656e7374726565746d61703a76656e75653a6e6f64652f35323232383434383131",
+    "street": "Market Street",
+    "suburb": "Napier South",
+    "district": "Napier"
+   },
+   {
+    "name": "Hold Street",
+    "address_line1": "Hold Street",
+    "formatted": "Hold Street, Killeen, TX 76541, United States of America",
+    "city": "Killeen",
+    "county": "Bell County",
+    "country_code": "us",
+    "lat": 31.115722,
+    "lon": -97.729879,
+    "result_type": "street",
+    "rank": {
+     "popularity": 2.068122822031572,
+     "confidence": 0,
+     "confidence_city_level": 0,
+     "match_type": "match_by_street"
+    },
+    "place_id": "5161c26856b66e58c0597f6dfdf49f1d3f40c0020492030b486f6c6420537472656574e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3231333634323939",
+    "street": "Hold Street"
+   }
+  ],
+  "hold_around_budapest": [],
+  "hunyadi_today": [
+   {
+    "name": "Budapest",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Central Hungary, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4978789,
+    "lon": 19.0402383,
+    "result_type": "city",
+    "category": "administrative",
+    "rank": {
+     "importance": 0.8084731985555511,
+     "popularity": 9.995467104553104,
+     "confidence": 0.25,
+     "confidence_city_level": 1,
+     "match_type": "match_by_city_or_disrict"
+    },
+    "place_id": "51f08ba60e4d0a3340592a6fec7ebabf4740f00101f90164fb120000000000c002089203084275646170657374"
+   },
+   {
+    "name": "Hunyadi utca",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Hunyadi utca, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.456353,
+    "lon": 19.14175,
+    "result_type": "street",
+    "rank": {
+     "popularity": 7.420797788944065,
+     "confidence": 0,
+     "confidence_city_level": 1,
+     "match_type": "match_by_street"
+    },
+    "place_id": "513f355eba49243340593b376dc669ba4740c0020492030c48756e796164692075746361e203256f70656e7374726565746d61703a7374726565743a706f6c796c696e653a38313732333338",
+    "street": "Hunyadi utca",
+    "suburb": "Klein-Pest"
+   }
+  ],
+  "hunyadi_around_budapest": [
+   {
+    "name": "Hunyadi téri vásárcsarnok",
+    "address_line1": "Hunyadi téri vásárcsarnok",
+    "formatted": "Hunyadi téri vásárcsarnok, Budapest, Hunyadi tér 4-5, 1067, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5051291,
+    "lon": 19.0662579,
+    "result_type": "amenity",
+    "category": "commercial.marketplace",
+    "rank": {
+     "importance": 0.2647815871063118,
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51059a1947f61033405903610212a8c04740f00101f901b54d000000000000c0020192031c48756e796164692074c3a972692076c3a173c3a172637361726e6f6be203226f70656e7374726565746d61703a76656e75653a72656c6174696f6e2f3139383933",
+    "street": "Hunyadi tér",
+    "suburb": "Terézváros",
+    "district": "6th district"
+   },
+   {
+    "name": "Hunyadi téri zsinagóga",
+    "address_line1": "Hunyadi téri zsinagóga",
+    "formatted": "Hunyadi téri zsinagóga, Budapest, Hunyadi tér 3, 1067, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5055943,
+    "lon": 19.0662604,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 0.2791651820367976,
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "5117050b71f610334059a2c56350b7c04740f00103f9016c2694e501000000c0020192031848756e796164692074c3a97269207a73696e6167c3b36761e203236f70656e7374726565746d61703a76656e75653a6e6f64652f38313436363538393234",
+    "street": "Hunyadi tér",
+    "suburb": "Terézváros",
+    "district": "6th district"
+   },
+   {
+    "name": "Hunyadi tér",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Hunyadi tér, 1007, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.506445,
+    "lon": 19.067005,
+    "result_type": "street",
+    "rank": {
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "5122ab5b3d2711334059821c9430d3c04740c0020492030c48756e796164692074c3a972e203256f70656e7374726565746d61703a7374726565743a706f6c796c696e653a37393138383433",
+    "street": "Hunyadi tér",
+    "suburb": "Budapest District VI"
+   },
+   {
+    "name": "Hunyadi utca",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Hunyadi utca, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.446995,
+    "lon": 19.127811,
+    "result_type": "street",
+    "rank": {
+     "popularity": 6.752523945910352,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51ae11c138b820334059de3cd52137b94740c0020492030c48756e796164692075746361e203256f70656e7374726565746d61703a7374726565743a706f6c796c696e653a38313735333838",
+    "street": "Hunyadi utca",
+    "suburb": "Klein-Pest"
+   },
+   {
+    "name": "Hunyadi tér",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Hunyadi tér, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.449126,
+    "lon": 19.130865,
+    "result_type": "street",
+    "rank": {
+     "popularity": 6.7532579134561805,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51e8305f5e802133405943e4f4f57cb94740c0020492030c48756e796164692074c3a972e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3330333937303934",
+    "street": "Hunyadi tér",
+    "suburb": "Klein-Pest"
+   }
+  ],
+  "hunyadi_hu_around_budapest": [
+   {
+    "name": "Hunyadi téri vásárcsarnok",
+    "address_line1": "Hunyadi téri vásárcsarnok",
+    "formatted": "Hunyadi téri vásárcsarnok, Budapest, Hunyadi tér 4-5, 1067, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5051291,
+    "lon": 19.0662579,
+    "result_type": "amenity",
+    "category": "commercial.marketplace",
+    "rank": {
+     "importance": 0.2647815871063118,
+     "popularity": 8.995467104553104,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51059a1947f61033405903610212a8c04740f00101f901b54d000000000000c0020192031c48756e796164692074c3a972692076c3a173c3a172637361726e6f6b",
+    "street": "Hunyadi tér",
+    "suburb": "Terézváros",
+    "district": "6th district"
+   }
+  ],
+  "danube_prom_around_budapest": [
+   {
+    "name": "Promenade City Hotel",
+    "address_line1": "Promenade City Hotel",
+    "formatted": "Promenade City Hotel, Budapest, Váci utca 22, 1052, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4939447,
+    "lon": 19.0527722,
+    "result_type": "amenity",
+    "category": "accommodation.hotel",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "515223997a820d3340592a44769439bf4740f00103f901ec67705802000000c0020192031450726f6d656e616465204369747920486f74656ce203246f70656e7374726565746d61703a76656e75653a6e6f64652f3130303733363936323336",
+    "street": "Váci utca",
+    "suburb": "Pest",
+    "district": "5th district"
+   },
+   {
+    "name": "Novotel Budapest Danube",
+    "address_line1": "Novotel Budapest Danube",
+    "formatted": "Novotel Budapest Danube, Budapest, Bem rakpart 33-34, 1027, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.508376,
+    "lon": 19.038634,
+    "result_type": "amenity",
+    "rank": {
+     "popularity": 8.774090620228018,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "517f83f6eae3093340592009fb7612c14740f00102f901139de10e00000000c002019203174e6f766f74656c2042756461706573742044616e756265e203216f70656e7374726565746d61703a76656e75653a7761792f323439363636383335",
+    "street": "Bem rakpart",
+    "suburb": "Varhegy"
+   },
+   {
+    "name": "Eurostars Danube Budapest",
+    "address_line1": "Eurostars Danube Budapest",
+    "formatted": "Eurostars Danube Budapest, Budapest, Asbóth utca 9, 1075, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.497179,
+    "lon": 19.058038,
+    "result_type": "amenity",
+    "rank": {
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51ddec0f94db0e33405906a1bc8fa3bf4740f00102f901ffaf852d00000000c002019203194575726f73746172732044616e756265204275646170657374e203216f70656e7374726565746d61703a76656e75653a7761792f373633373336303633",
+    "street": "Asbóth utca",
+    "suburb": "Belvaros"
+   },
+   {
+    "name": "Four Points by Sheraton Budapest Danube",
+    "address_line1": "Four Points by Sheraton Budapest Danube",
+    "formatted": "Four Points by Sheraton Budapest Danube, Budapest, Garam utca 4/a, 1133, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5221956,
+    "lon": 19.0542814,
+    "result_type": "amenity",
+    "category": "accommodation.hotel",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 8.523666527346167,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51f6c7c562e50d334059bc0e304ed7c24740f00103f901c0f1a6da02000000c00201920327466f757220506f696e7473206279205368657261746f6e2042756461706573742044616e756265e203246f70656e7374726565746d61703a76656e75653a6e6f64652f3132323538333038353434",
+    "street": "Garam utca",
+    "suburb": "Újlipótváros",
+    "district": "13th district"
+   },
+   {
+    "name": "Danube International Church",
+    "address_line1": "Danube International Church",
+    "formatted": "Danube International Church, Budapest, Etele út 55, 1119, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.46452,
+    "lon": 19.0317935,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 8.266321555370642,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51b2b96a9e2308334059412b306475bb4740f00103f9016002e57301000000c0020192031b44616e75626520496e7465726e6174696f6e616c20436875726368e203236f70656e7374726565746d61703a76656e75653a6e6f64652f36323339333535343838",
+    "street": "Etele út",
+    "suburb": "Kelenföld",
+    "district": "11th district"
+   }
+  ],
+  "dunakorzo_around_budapest": [
+   {
+    "name": "Duna korzó",
+    "address_line1": "Szentendre",
+    "formatted": "Szentendre, Duna korzó, 2000, Hungary",
+    "city": "Szentendre",
+    "county": "Pest",
+    "country_code": "hu",
+    "lat": 47.6608585,
+    "lon": 19.078801,
+    "result_type": "street",
+    "rank": {
+     "importance": 0.05338678492408633,
+     "popularity": 6.325413152200819,
+     "confidence": 1,
+     "confidence_street_level": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "5160e4654d2c143340594e64e60297d44740f00102f9019df19b0d00000000c0020492030b44756e61206b6f727ac3b3",
+    "street": "Duna korzó",
+    "suburb": "Bükköspart",
+    "district": "Rózsakerti lakótelep"
+   }
+  ],
+  "eger_today": [
+   {
+    "name": "Budapest",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Central Hungary, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4978789,
+    "lon": 19.0402383,
+    "result_type": "city",
+    "category": "administrative",
+    "rank": {
+     "importance": 0.8084731985555511,
+     "popularity": 9.995467104553104,
+     "confidence": 0.25,
+     "confidence_city_level": 1,
+     "match_type": "match_by_city_or_disrict"
+    },
+    "place_id": "51f08ba60e4d0a3340592a6fec7ebabf4740f00101f90164fb120000000000c002089203084275646170657374"
+   },
+   {
+    "name": "Egér út",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Egér út, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.457171,
+    "lon": 19.025732,
+    "result_type": "street",
+    "rank": {
+     "popularity": 7.612808413350585,
+     "confidence": 0,
+     "confidence_city_level": 1,
+     "match_type": "match_by_street"
+    },
+    "place_id": "51ef75525f9606334059fed64e9484ba4740c002049203094567c3a97220c3ba74e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3333333539363635",
+    "street": "Egér út",
+    "suburb": "Újbuda"
+   }
+  ],
+  "eger_around_budapest": [
+   {
+    "name": "Két Egér Könyvesbolt",
+    "address_line1": "Két Egér Könyvesbolt",
+    "formatted": "Két Egér Könyvesbolt, Budapest, Ráday utca 20, 1092, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4869285,
+    "lon": 19.0635986,
+    "result_type": "amenity",
+    "category": "commercial.books",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 8.995467104553104,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51461273ff4710334059c37e4fac53be4740f00103f90163d6e79b00000000c002019203174bc3a974204567c3a972204bc3b66e79766573626f6c74e203236f70656e7374726565746d61703a76656e75653a6e6f64652f32363135363632313739",
+    "street": "Ráday utca",
+    "suburb": "Belső-Ferencváros",
+    "district": "9th district"
+   },
+   {
+    "name": "Egér út",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Egér út, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.457171,
+    "lon": 19.025732,
+    "result_type": "street",
+    "rank": {
+     "popularity": 7.612808413350585,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51ef75525f9606334059fed64e9484ba4740c002049203094567c3a97220c3ba74e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3333333539363635",
+    "street": "Egér út",
+    "suburb": "Újbuda"
+   },
+   {
+    "name": "Egér út",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Egér út, 2040, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.462435,
+    "lon": 18.988757,
+    "result_type": "street",
+    "rank": {
+     "popularity": 6.858839302668812,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51eab0c22d1ffd3240594cc3f01131bb4740c002049203094567c3a97220c3ba74e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3333333537373735",
+    "street": "Egér út",
+    "suburb": "Vasad"
+   },
+   {
+    "name": "Éger utca",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Éger utca, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.424955,
+    "lon": 19.026504,
+    "result_type": "street",
+    "rank": {
+     "popularity": 6.628439715542131,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51933655f7c806334059c6a2e9ec64b64740c0020492030ac3896765722075746361e203256f70656e7374726565746d61703a7374726565743a706f6c796c696e653a38313731323631",
+    "street": "Éger utca",
+    "suburb": "Budafok"
+   }
+  ],
+  "eger_around_eger": [
+   {
+    "name": "Castle of Eger",
+    "address_line1": "Castle of Eger",
+    "formatted": "Castle of Eger, Sánc, Eger, Heves, Hungary",
+    "city": "Eger",
+    "county": "Heves",
+    "country_code": "hu",
+    "lat": 47.9041103,
+    "lon": 20.3794997,
+    "result_type": "amenity",
+    "category": "leisure.park",
+    "rank": {
+     "importance": 0.37694663196902717,
+     "popularity": 7.3661034970007515,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51815770e42661344059063de5e2b9f34740f00101f9016f85170100000000c0020192030e436173746c65206f662045676572",
+    "suburb": "Sánc"
+   },
+   {
+    "name": "Erlau",
+    "address_line1": "Sánc",
+    "formatted": "Sánc, Eger, Heves, Hungary",
+    "city": "Eger",
+    "county": "Heves",
+    "country_code": "hu",
+    "lat": 47.897133,
+    "lon": 20.377592,
+    "result_type": "city",
+    "rank": {
+     "popularity": 6.759619951587276,
+     "confidence": 0.5,
+     "confidence_city_level": 0.5,
+     "match_type": "full_match"
+    },
+    "place_id": "51323b8bdea960344059c8940f41d5f24740c0020892030545726c6175e2031e77686f736f6e66697273743a6c6f63616c6974793a313031373531373139",
+    "suburb": "Sánc"
+   },
+   {
+    "name": "Eger",
+    "address_line1": "Eger",
+    "formatted": "Eger, Sánc, Eger, Heves, Hungary",
+    "city": "Eger",
+    "county": "Heves",
+    "country_code": "hu",
+    "lat": 47.903889,
+    "lon": 20.388889,
+    "result_type": "amenity",
+    "rank": {
+     "popularity": 6.001487937851185,
+     "confidence": 0.5,
+     "match_type": "full_match"
+    },
+    "place_id": "512ec6c03a8e63344059691b7fa2b2f34740f00103f9013763474803000000c0020192030445676572e203246f70656e7374726565746d61703a76656e75653a6e6f64652f3134303937353339383935",
+    "suburb": "Sánc"
+   },
+   {
+    "name": "Eger",
+    "address_line1": "Eger",
+    "formatted": "Eger, Állomás tér 1, 3300, Hungary",
+    "city": "Eger",
+    "county": "Heves",
+    "country_code": "hu",
+    "lat": 47.8916692,
+    "lon": 20.3818592,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 0.34431618017923493,
+     "popularity": 6.0675587218344615,
+     "confidence": 0.5,
+     "match_type": "full_match"
+    },
+    "place_id": "513ead4786c161344059dd6c623722f24740f00103f901718e021000000000c0020192030445676572e203226f70656e7374726565746d61703a76656e75653a6e6f64652f323638363032393933",
+    "street": "Állomás tér",
+    "suburb": "Csákó"
+   },
+   {
+    "name": "Eger Téglagyár",
+    "address_line1": "Eger Téglagyár",
+    "formatted": "Eger Téglagyár, Eger, Homok utca, 3300, Hungary",
+    "city": "Eger",
+    "county": "Heves",
+    "country_code": "hu",
+    "lat": 47.8935973,
+    "lon": 20.396824,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 6.512321660177031e-05,
+     "popularity": 5.356524322656316,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "519544f64196653440599fa5756561f24740f00103f901f150263502000000c00201920310456765722054c3a9676c616779c3a172e203236f70656e7374726565746d61703a76656e75653a6e6f64652f39343831363338313239",
+    "street": "Homok utca",
+    "suburb": "Tihamér"
+   }
+  ],
+  "great_market_around_budapest": [
+   {
+    "name": "Great Market Hall",
+    "address_line1": "Great Market Hall",
+    "formatted": "Great Market Hall, Budapest, Vámház körút 1-3, 1093, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4865753,
+    "lon": 19.0589936,
+    "result_type": "amenity",
+    "category": "commercial.marketplace",
+    "rank": {
+     "importance": 0.42316500223065584,
+     "popularity": 8.995467104553104,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "515eac5e341a0f3340594c45741948be4740f00102f9011327730100000000c002019203114772656174204d61726b65742048616c6c",
+    "street": "Vámház körút",
+    "suburb": "Belső-Ferencváros",
+    "district": "9th district"
+   }
+  ],
+  "gellert_around_budapest": [
+   {
+    "name": "Gellért Hill",
+    "address_line1": "Gellért Hill",
+    "formatted": "Gellért Hill, Budapest, 1118, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.486916,
+    "lon": 19.044562,
+    "result_type": "amenity",
+    "category": "natural.mountain.peak",
+    "rank": {
+     "importance": 0.4810518668891806,
+     "popularity": 8.54260199913573,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51f4a44c6a680b33405917f3734353be4740f00103f901394c743900000000c0020192030d47656c6cc3a972742048696c6c"
+   }
+  ],
+  "bastion_around_budapest": [
+   {
+    "name": "Fisherman's Bastion",
+    "address_line1": "Fisherman's Bastion",
+    "formatted": "Fisherman's Bastion, Budapest, Hunyadi János út, 1011, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5023053,
+    "lon": 19.0346998,
+    "result_type": "amenity",
+    "category": "tourism.attraction",
+    "rank": {
+     "importance": 0.44657497932943896,
+     "popularity": 8.995467104553104,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51802d0a16e208334059c20d428a4bc04740f00101f901e0de110100000000c002019203134669736865726d616e27732042617374696f6e",
+    "street": "Hunyadi János út",
+    "suburb": "Buda",
+    "district": "1st district"
+   }
+  ],
+  "lehel_around_budapest": [
+   {
+    "name": "Lehel tér",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Lehel tér, 1007, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.516782,
+    "lon": 19.06132,
+    "result_type": "street",
+    "rank": {
+     "popularity": 8.839422954831793,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "513997e2aab20f334059ab949ee925c24740c0020492030a4c6568656c2074c3a972e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3330333937393333",
+    "street": "Lehel tér",
+    "suburb": "Vár"
+   },
+   {
+    "name": "Lehel utcai Könyvtár",
+    "address_line1": "Lehel utcai Könyvtár",
+    "formatted": "Lehel utcai Könyvtár, Budapest, Lehel utca 31, 1134, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5205438,
+    "lon": 19.0689129,
+    "result_type": "amenity",
+    "category": "education.library",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 7.953926668870321,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51c4c59b46a4113340595a91e22da1c24740f00103f901c3277dd300000000c002019203164c6568656c207574636169204bc3b66e797674c3a172e203236f70656e7374726565746d61703a76656e75653a6e6f64652f33353438313934373535",
+    "street": "Lehel utca",
+    "suburb": "Angyalföld",
+    "district": "13th district"
+   },
+   {
+    "name": "Lehel utca",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Lehel utca, 1007, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.522119,
+    "lon": 19.071554,
+    "result_type": "street",
+    "rank": {
+     "popularity": 7.799815920158869,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51e2e5e95c511233405964cf9ecbd4c24740c0020492030a4c6568656c2075746361e203266f70656e7374726565746d61703a7374726565743a706f6c796c696e653a3330333937363630",
+    "street": "Lehel utca",
+    "suburb": "Angyalföld"
+   },
+   {
+    "name": "Mega Market ruházat",
+    "address_line1": "Mega Market ruházat",
+    "formatted": "Mega Market ruházat, Budapest, Lehel utca 64-68, 1135, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5286172,
+    "lon": 19.0795315,
+    "result_type": "amenity",
+    "category": "commercial.clothing.clothes",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "popularity": 7.983319140276568,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "517880272d5c14334059320d79baa9c34740f00103f9019b97c68202000000c002019203144d656761204d61726b657420727568c3a17a6174",
+    "street": "Lehel utca",
+    "suburb": "Angyalföld",
+    "district": "13th district"
+   },
+   {
+    "name": "Lehel utca",
+    "address_line1": "Budapest",
+    "formatted": "Budapest, Lehel utca, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.545994,
+    "lon": 19.108123,
+    "result_type": "street",
+    "rank": {
+     "popularity": 6.806670536850618,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "5106f2ecf2ad1b334059f7e7a221e3c54740c0020492030a4c6568656c2075746361e203256f70656e7374726565746d61703a7374726565743a706f6c796c696e653a37393234313734",
+    "street": "Lehel utca",
+    "suburb": "Pestújhely"
+   }
+  ],
+  "parliament_around_budapest": [
+   {
+    "name": "Hungarian Parliament Building",
+    "address_line1": "Hungarian Parliament Building",
+    "formatted": "Hungarian Parliament Building, Varhegy, Budapest, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.50726,
+    "lon": 19.04536,
+    "result_type": "amenity",
+    "rank": {
+     "popularity": 8.968798822294506,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51eb8b84b69c0b334059d4484be5edc04740c0020192031d48756e67617269616e205061726c69616d656e74204275696c64696e67e2031767656f6e616d65733a76656e75653a3131353530363435",
+    "suburb": "Varhegy"
+   },
+   {
+    "name": "Hungarian-Dutch Building & Trade Kft",
+    "address_line1": "Hungarian-Dutch Building & Trade Kft",
+    "formatted": "Hungarian-Dutch Building & Trade Kft, Budapest, 1113, Hungary",
+    "city": "Budapest",
+    "county": "Budapest",
+    "country_code": "hu",
+    "lat": 47.480964,
+    "lon": 19.034252,
+    "result_type": "amenity",
+    "rank": {
+     "popularity": 7.883042430132876,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "5195d233bdc408334059d446753a90bd4740f00103f901e16d901c03000000c0020192032448756e67617269616e2d4475746368204275696c64696e672026205472616465204b6674e203246f70656e7374726565746d61703a76656e75653a6e6f64652f3133333634313239323439",
+    "suburb": "Kis-Gellérthegy"
+   },
+   {
+    "name": "Hungarian-Dutch Building & Trade Kft.",
+    "address_line1": "Hungarian-Dutch Building & Trade Kft.",
+    "formatted": "Hungarian-Dutch Building & Trade Kft., Budapest, Villányi út 48/b, 1113, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.4809639,
+    "lon": 19.0342522,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 8.408560311279495e-05,
+     "confidence": 0,
+     "match_type": "full_match"
+    },
+    "place_id": "51e9d08ec0c4083340593f879e3990bd4740f00103f901e16d901c03000000c0020192032548756e67617269616e2d4475746368204275696c64696e672026205472616465204b66742e",
+    "street": "Villányi út",
+    "suburb": "Szentimreváros",
+    "district": "11th district"
+   }
+  ],
+  "matthias_around_budapest": [
+   {
+    "name": "Matthias Church",
+    "address_line1": "Matthias Church",
+    "formatted": "Matthias Church, Budapest, Szentháromság tér 2, 1014, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5020118,
+    "lon": 19.0342109,
+    "result_type": "amenity",
+    "rank": {
+     "importance": 0.47599980794109886,
+     "popularity": 8.995467104553104,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51afaaa80bc208334059619a33ec41c04740f00102f901e9a2360200000000c0020192030f4d6174746869617320436875726368",
+    "street": "Szentháromság tér",
+    "suburb": "Castle District",
+    "district": "1st district"
+   }
+  ],
+  "szechenyi_around_budapest": [
+   {
+    "name": "Széchenyi Thermal Bath",
+    "address_line1": "Széchenyi Thermal Bath",
+    "formatted": "Széchenyi Thermal Bath, Budapest, Állatkerti körút 9-11, 1146, Hungary",
+    "city": "Budapest",
+    "country_code": "hu",
+    "lat": 47.5184354,
+    "lon": 19.0825223,
+    "result_type": "amenity",
+    "category": "entertainment.water_park",
+    "rank": {
+     "importance": 0.44236263041382023,
+     "popularity": 8.433648682398932,
+     "confidence": 1,
+     "match_type": "full_match"
+    },
+    "place_id": "51d2b0732e20153340595a0b58175cc24740f00101f9014f4a000000000000c00201920317537ac3a96368656e796920546865726d616c2042617468",
+    "street": "Állatkerti körút",
+    "suburb": "City Park",
+    "district": "14th district"
+   }
+  ]
+ }
+}

@@ -26,6 +26,13 @@ plan's open issues are shown with it on every turn that displays it. A model use
 this text from the plan; it reworded untouched days on every turn and filled gaps the plan
 did not have. ITINERARY_RENDERER=llm brings it back, for comparison only.
 
+After the planner's draft, code checks two things it cannot be trusted to have done. Every
+requested day must appear exactly once; a plan still missing one is labelled partial. And
+every main stop the planner did not look up is looked up on the map around its day's town.
+A stop no lookup confirms is marked as unconfirmed; one a reliable web source says has
+closed or changed use is removed — the reviewer reads the sources, and code checks its
+quote against them before anything is taken out.
+
 Every LLM call is logged as a step {module, prompt, response} with module names matching
 the architecture diagram (Conversational Intake, ReAct Planner, Plan Editor, Reflection
 Layer, Itinerary Q&A, and Output Formatter when ITINERARY_RENDERER=llm). Steps contain ONLY
@@ -37,13 +44,14 @@ import json
 import os
 import re
 import time
-import unicodedata
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from .llm import (chat, is_timeout, parse_json, set_wall as llm_set_wall,
                   wall_exceeded, ConfigError)
-from .tools import run_tool, route_matrix, ToolError, TOOL_CATALOG, geocode_place
-from . import audit, schemas, obs, usage
+from .tools import (run_tool, route_matrix, ToolError, TOOL_CATALOG, geocode_place,
+                    places_at, venue_status_sources)
+from . import audit, places, schemas, obs, usage
 from .usage import CallLimitExceeded
 
 # The planner is bounded by both a step count and a clock, whichever binds first.
@@ -647,6 +655,12 @@ def _is_computed_defect(text):
     return bool(_COMPUTED_DEFECT.match((text or "").strip()))
 
 
+def _computed_defects(plan, prof, hours_seen=None):
+    """Every defect code can prove: timing, the days asked for, and hours a lookup returned."""
+    return (audit.check_schedule(plan, prof) + audit.check_days(plan, prof)
+            + audit.check_opening_hours(plan, hours_seen))
+
+
 def _localise(tool, tool_input, prof):
     """Fill in the destination on a place lookup that did not name one.
 
@@ -662,23 +676,524 @@ def _localise(tool, tool_input, prof):
     return {**tool_input, "near": destination}
 
 
-def _remember_hours(cache, observation, coords_cache=None):
-    """Record what a maps_tool lookup returned, keyed by venue name.
+def _matched_place(observation):
+    """The place a maps_tool lookup confirmed, or None for anything short of a match."""
+    if not isinstance(observation, dict) or observation.get("status") != "match":
+        return None
+    place = observation.get("place")
+    return place if isinstance(place, dict) and place.get("name") else None
 
-    Only entries with actual hours are kept in `cache`: a venue OpenStreetMap has not tagged
-    is unknown, and storing None would make the checker treat unknown as checked.
+
+def _remember_hours(cache, observation, coords_cache=None):
+    """Record what a confirmed maps_tool match returned, keyed by venue name.
+
+    Only a match counts: hours from a result that is not the place asked for are some other
+    place's hours. Only actual hours are kept in `cache`: a venue OpenStreetMap has not
+    tagged is unknown, and storing None would make the checker treat unknown as checked.
     Coordinates are kept separately and are free — they came back with the same response, so
     the routing pass later can reuse them instead of geocoding again.
+
+    Keyed by the matched name and by the name the planner asked for, since the plan may use
+    either: "Hunyadi Square Market" is confirmed as "Hunyadi téri vásárcsarnok".
     """
-    if not isinstance(observation, dict):
+    place = _matched_place(observation)
+    if not place:
         return
-    for r in (observation.get("results") or []):
-        if not isinstance(r, dict) or not r.get("name"):
+    query = observation.get("query") or ""
+    near = observation.get("near") or ""
+    keys = dict.fromkeys(k for k in (place["name"], query, places.strip_town(query, [near]))
+                         if k)
+    for key in keys:
+        if cache is not None and place.get("open_hours"):
+            cache.setdefault(key, place["open_hours"])
+        if coords_cache is not None and place.get("lat") is not None \
+                and place.get("lon") is not None:
+            coords_cache.setdefault(key, (place["lat"], place["lon"]))
+
+
+# ---------- Places a lookup could not confirm ----------
+def _is_main_stop(item, prof, town=""):
+    """A place the traveller is sent to see. Meals, free time and journeys point at an area
+    by design, as does a neighbourhood or the town itself ("Jewish Quarter", "Budapest city
+    center", "Eger"); and the traveller's own lodging or start and end points are theirs to
+    know."""
+    venue, name = item.get("venue") or "", item.get("name")
+    if not venue or audit.is_meal(name) or audit.is_flexible(name) or _is_transfer(name):
+        return False
+    if places.is_area(venue, places.town_words(prof.get("destination"), town)):
+        return False
+    own = {_plain(prof.get(k)) for k in ("lodging", "start_point", "end_point") if prof.get(k)}
+    return _plain(venue) not in own
+
+
+def _lookup_state(venue, lookups, destination=""):
+    """"confirmed" if a map lookup confirmed this stop, "failed" if one was tried and none
+    confirmed it, None if none was made for it.
+
+    Confirmed by a match for the same name, or by a matched name that is the stop's in
+    another language ("Hunyadi Square Market" / "Hunyadi téri vásárcsarnok"). Each lookup is
+    judged against its own town, so a day-trip stop confirmed around Eger stays confirmed in
+    a Budapest trip.
+    """
+    tried = False
+    for lk in lookups or ():
+        towns = places.town_words(lk.get("near"), destination)
+        # A retry under a local name is made for a stop by name ("for"): "Lehel Csarnok"
+        # answers for "Lehel Market" though the two share only one word.
+        asked = places.same_place(venue, lk["query"], towns) or bool(
+            lk.get("for") and places.same_place(venue, lk["for"], towns))
+        if lk["status"] == "match":
+            # Another lookup's place answers for this stop only if the stop has a word of
+            # its own to match: live, the match for "Buda Castle" was confirming "Citadella",
+            # whose only word just means a castle.
+            distinctive = bool(places.describe(venue, towns)[0])
+            if asked or (distinctive and lk.get("name")
+                         and places.name_matches(venue, lk["name"], towns)):
+                return "confirmed"
+        elif asked:
+            tried = True
+    return "failed" if tried else None
+
+
+def _day_town(day, prof, lookups=()):
+    """Where a day is spent: the planner's `town` for it, else the town of a lookup the
+    planner made for one of its stops away from the destination (a day trip it did not
+    label), else the destination."""
+    destination = prof.get("destination") or ""
+    if day.get("town"):
+        return day["town"]
+    home = _plain(destination.split(",")[0])
+    for item in day.get("items", []):
+        for lk in lookups or ():
+            near = lk.get("near") or ""
+            if (near and _plain(near.split(",")[0]) != home and item.get("venue")
+                    and places.same_place(item["venue"], lk["query"],
+                                          places.town_words(near, destination))):
+                return near
+    return destination
+
+
+def _mark_unconfirmed(plan, lookups, prof, evidence=None):
+    """Flag each main stop a map lookup tried and could not confirm. Returns (plan, venues).
+
+    Lookups come from the planner, which decides what to do with a no_match (retry under the
+    local name, check the place with a web search, replace it, or keep it), and from the
+    check after drafting, which looks up the stops the planner did not. This records the
+    outcome, so a stop kept without a match reaches the traveller marked as unconfirmed
+    rather than looking as checked as the rest.
+
+    A stop can also be on the map while something else operates at its address — the
+    building still carries the market's name, the map lists a museum inside. Without a
+    source confirming it closed, the stop is kept, with a note saying what the map lists.
+    """
+    destination = prof.get("destination") or ""
+    flagged, days = [], []
+    for day in plan.get("days", []):
+        town = _day_town(day, prof, lookups)
+        items = []
+        for item in day.get("items", []):
+            item = {k: v for k, v in item.items() if k not in ("unconfirmed", "address_note")}
+            venue = item.get("venue") or ""
+            if lookups and _is_main_stop(item, prof, town):
+                if _lookup_state(venue, lookups, destination) == "failed":
+                    item["unconfirmed"] = True
+                    flagged.append(venue)
+                note = _address_note((evidence or {}).get(_plain(venue)))
+                if note:
+                    item["address_note"] = note
+            items.append(item)
+        days.append({**day, "items": items})
+    return {**plan, "days": days}, flagged
+
+
+def _address_note(ev):
+    """The traveller's note when the map lists something else at a stop's address."""
+    found = (ev or {}).get("address") or {}
+    if found.get("operating") is not False or not found.get("others"):
+        return ""
+    return (f"The map now lists {_and_list(found['others'][:2])} at {found['label']} — check "
+            "that this stop still operates before you go.")
+
+
+def _and_list(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
+
+
+# ---------- After the draft: stops the planner did not look up ----------
+# The planner chooses what to look up, and a run that looks up nothing confirms nothing: one
+# put "Hold Street Market" in day 3 straight from a web page. So once a draft exists, every
+# main stop no lookup was made for is looked up here, in code, around its day's town. These
+# run in parallel and cost no model call. Bounded by their own clock, like the routing pass.
+PLACE_CHECK_SECONDS = int(os.environ.get("PLACE_CHECK_SECONDS", "12"))
+_MAX_PLACE_CHECKS = 12
+# Skipped when less than this is left: the review and a fix matter more than the check.
+_PLACE_CHECK_RESERVE_SECONDS = 60
+
+
+def _in_parallel(calls, timeout):
+    """Run zero-argument callables concurrently. Results in order; None for any that failed
+    or had not finished when `timeout` ran out."""
+    if not calls:
+        return []
+    pool = ThreadPoolExecutor(max_workers=min(6, len(calls)))
+    futures = [pool.submit(call) for call in calls]
+    wait(futures, timeout=max(0.1, timeout))
+    pool.shutdown(wait=False, cancel_futures=True)
+    out = []
+    for future in futures:
+        try:
+            out.append(future.result(timeout=0) if future.done() else None)
+        except Exception:  # noqa: BLE001 — a failed lookup is "no result", never a lost turn
+            out.append(None)
+    return out
+
+
+def _check_places(plan, prof, lookups, evidence, hours_seen=None, coords_seen=None,
+                  run_id=None, deadline=None):
+    """Look up the main stops nobody looked up, then find web sources on the ones no lookup
+    confirmed. Fills `lookups` and `evidence` in place; changes nothing in the plan.
+
+    The sources are for the reviewer, which says whether any of them states that a stop
+    has closed or changed use (see _verified_closures). Each venue is searched once per run.
+    """
+    if _expired(deadline, reserve=_PLACE_CHECK_RESERVE_SECONDS):
+        obs.log("place_check_skipped", run_id=run_id)
+        return
+    started = time.monotonic()
+    destination = prof.get("destination") or ""
+
+    def stops():
+        for day in plan.get("days", []):
+            town = _day_town(day, prof, lookups)
+            for item in day.get("items", []):
+                if _is_main_stop(item, prof, town):
+                    yield item["venue"], town
+
+    todo = {}
+    for venue, town in stops():
+        if _lookup_state(venue, lookups, destination) is None:
+            todo.setdefault((_plain(venue), _plain(town)), (venue, town))
+    jobs = list(todo.values())[:_MAX_PLACE_CHECKS]
+    results = _in_parallel([lambda v=v, t=t: run_tool("maps_tool", {"query": v, "near": t})
+                            for v, t in jobs], PLACE_CHECK_SECONDS)
+    checked = []
+    for (venue, town), out in zip(jobs, results):
+        if out is None:
+            out = {"status": "error", "error_type": "timeout"}
+        if out.get("status") not in ("match", "no_match", "error") \
+                or out.get("error_type") == "bad_input":
             continue
-        if cache is not None and r.get("open_hours"):
-            cache.setdefault(r["name"], r["open_hours"])
-        if coords_cache is not None and r.get("lat") is not None and r.get("lon") is not None:
-            coords_cache.setdefault(r["name"], (r["lat"], r["lon"]))
+        checked.append({"query": venue, "near": town, "status": out["status"],
+                        "name": (out.get("place") or {}).get("name") or "", "by": "check"})
+        _remember_hours(hours_seen, {**out, "query": venue, "near": town}, coords_seen)
+    lookups.extend(checked)
+
+    need = {}
+    for venue, town in stops():
+        key = _plain(venue)
+        if key not in evidence and _lookup_state(venue, lookups, destination) == "failed":
+            need.setdefault(key, (venue, town))
+
+    def left():
+        return PLACE_CHECK_SECONDS - (time.monotonic() - started)
+
+    found = _in_parallel([lambda v=v, t=t: venue_status_sources(v, t)
+                          for v, t in need.values()], left()) if left() > 1 else []
+    fresh = []
+    for (key, (venue, town)), sources in zip(need.items(), found):
+        if sources is not None:             # not finished in time: try again next pass
+            evidence[key] = {"venue": venue, "town": town, "sources": sources}
+            fresh.append(key)
+
+    retried = _retry_local_names(evidence, fresh, lookups, hours_seen, coords_seen, left)
+    _check_addresses(evidence, retried, destination, left)
+    obs.log("places_checked_after_draft", run_id=run_id, looked_up=len(jobs),
+            matched=sum(1 for lk in checked if lk["status"] == "match"),
+            no_match=[lk["query"] for lk in checked if lk["status"] == "no_match"],
+            errors=[lk["query"] for lk in checked if lk["status"] == "error"],
+            sources_for=[v for v, _ in need.values()],
+            retried={evidence[k]["venue"]: evidence[k].get("local_name") for k in retried},
+            confirmed_by_retry=[evidence[k]["venue"] for k in retried
+                                if evidence[k].get("confirmed_as")],
+            at_address={evidence[k]["venue"]: evidence[k]["address"] for k in retried
+                        if evidence[k].get("address")},
+            seconds=round(time.monotonic() - started, 1))
+
+
+def _retry_local_names(evidence, keys, lookups, hours_seen, coords_seen, left):
+    """One more map lookup per failed stop, under a local name its sources give.
+
+    "Lehel Market" is not on the map; "Lehel Csarnok" is, and a source says that is its name.
+    The retry is recorded for the stop ("for"), so a match confirms it. Returns the keys
+    that were retried.
+    """
+    jobs = []
+    for key in keys:
+        ev = evidence[key]
+        names = places.local_names(ev["venue"], [f"{s['title']} {s['content']}"
+                                                 for s in ev["sources"]])
+        if names:
+            ev["local_name"] = names[0]
+            jobs.append(key)
+    outs = _in_parallel([lambda k=k: run_tool("maps_tool", {"query": evidence[k]["local_name"],
+                                                            "near": evidence[k]["town"]})
+                         for k in jobs], left()) if jobs and left() > 1 else []
+    retried = []
+    for key, out in zip(jobs, outs):
+        ev = evidence[key]
+        if not out or out.get("status") not in ("match", "no_match", "error") \
+                or out.get("error_type") == "bad_input":
+            continue
+        retried.append(key)
+        place = out.get("place") or {}
+        lookups.append({"query": ev["local_name"], "near": ev["town"], "status": out["status"],
+                        "name": place.get("name") or "", "by": "retry", "for": ev["venue"]})
+        if out["status"] == "match":
+            ev["confirmed_as"] = place.get("name")
+            ev["spot"] = {"lat": place.get("lat"), "lon": place.get("lon"),
+                          "label": place.get("street") or place.get("address") or "",
+                          "street": place.get("street") or "",
+                          "housenumber": place.get("housenumber") or "",
+                          "category": place.get("category") or ""}
+            _remember_hours(hours_seen, {**out, "query": ev["venue"], "near": ev["town"]},
+                            coords_seen)
+    return retried
+
+
+def _check_addresses(evidence, keys, destination, left):
+    """What operates at the address of each stop a retry put on the map.
+
+    A match confirms a place and where it is, not that it still operates: "Belvárosi Piac"
+    matches as the building at Hold utca 13, and the map lists the Light Art Museum there,
+    and no market. `operating` is True when something of the stop's own kind is there —
+    the matched place itself, as Lehel Csarnok is a marketplace — False when only places of
+    other kinds share its street address, None when the map cannot say.
+
+    Only for a building, one with a house number: a promenade has none, and the hotels along
+    it replace nothing. Places at a neighbouring address are not at this one, and cafés and
+    food stalls share buildings with markets all the time, so neither counts as a replacement.
+    """
+    todo = []
+    for key in keys:
+        ev, spot = evidence[key], evidence[key].get("spot") or {}
+        wanted = places.required_kinds(ev["venue"], places.town_words(destination, ev["town"]))
+        if not wanted or spot.get("lat") is None:
+            continue
+        if places.kinds_of_categories([spot["category"]]) & wanted:
+            ev["address"] = {"label": spot["label"], "operating": True, "others": []}
+        elif spot.get("housenumber"):
+            todo.append((key, wanted))
+    outs = _in_parallel([lambda k=k: places_at(evidence[k]["spot"]["lat"],
+                                               evidence[k]["spot"]["lon"])
+                         for k, _ in todo], left()) if todo and left() > 0.5 else []
+    for (key, wanted), here in zip(todo, outs):
+        if here is None:
+            continue
+        spot = evidence[key]["spot"]
+        same = [p for p in here if _plain(f"{p['street']} {p['housenumber']}") ==
+                _plain(spot["street"])]
+        listed = [(p["name"], places.kinds_of_categories(p["categories"])) for p in same]
+        operating = any(kinds & wanted for _, kinds in listed)
+        others = [name for name, kinds in listed
+                  if kinds - {"food"} and not kinds & wanted]
+        evidence[key]["address"] = {"label": spot["label"], "operating": operating,
+                                    "others": list(dict.fromkeys(others))[:3]}
+
+
+def _closure_candidates(plan, evidence, judged):
+    """Stops still in the plan with sources the reviewer has not yet judged.
+
+    A stop whose own kind the map lists at its address is operating, and is not asked about.
+    Where the map lists something else there, the reviewer is told what.
+    """
+    present = {_plain(i.get("venue")) for d in plan.get("days", [])
+               for i in d.get("items", []) if i.get("venue")}
+    out = []
+    for key, ev in evidence.items():
+        found = ev.get("address") or {}
+        if key in present and key not in judged and ev["sources"] \
+                and found.get("operating") is not True:
+            entry = {"venue": ev["venue"], "town": ev["town"],
+                     "sources": [{"url": s["url"], "title": s["title"],
+                                  "content": s["content"][:600]}
+                                 for s in ev["sources"][:3]]}
+            if found.get("others"):
+                entry["map_at_its_address"] = (
+                    f"At {found['label']} the map now lists {_and_list(found['others'])}, "
+                    "and nothing of this stop's kind.")
+            out.append(entry)
+    return out[:4]
+
+
+# Not evidence that a place closed: anyone can post there.
+_UNRELIABLE_HOSTS = ("youtube.com", "youtu.be", "tiktok.com", "instagram.com", "facebook.com",
+                     "reddit.com", "twitter.com", "x.com", "quora.com")
+# The quote must say the change is permanent. "Closed on Mondays", "closed for renovation"
+# and "temporarily closed" do not, and a stop is not removed over them.
+_PERMANENT_CHANGE = re.compile(
+    r"\b(permanently|demolish\w*|no longer|converted|now (?:houses?|home to|hosts)|"
+    r"turned into|replaced by|ceased|defunct|former|repurposed|reopened as|"
+    r"transformed into|closed (?:down|for good|in \d{4})|shut down|has (?:now )?closed|"
+    r"went out of business)\b")
+
+
+def _unreliable(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return "pinterest" in host or any(host == h or host.endswith("." + h)
+                                      for h in _UNRELIABLE_HOSTS)
+
+
+# Wording that says another place now uses the venue's building, without saying "closed":
+# "the Light Art Museum ... housed in the historic Hold Street Market Hall".
+_REUSE = re.compile(r"\b(housed in|houses|occupies|occupied by|is home to|in the (?:old|former|"
+                    r"historic|restored|renovated))\b")
+
+
+def _verified_closures(claims, evidence, destination=""):
+    """The reviewer's closure claims that hold up against the sources it was shown.
+
+    Each claim must cite one of that venue's sources by URL and quote it word for word; the
+    source must name the venue and not be a site anyone can post to. Then either:
+
+      * closed — the quote says the closure or change of use is permanent; or
+      * replaced — the quote says another place now uses the building, and that place is of
+        a different kind (a museum in a market hall): one the map lists at the venue's
+        address, or one the quote names.
+
+    Never when the map lists something of the venue's own kind at its address: that is the
+    map saying it still operates, and a source about the market's restaurant closing must
+    not remove the market. Anything short of this keeps the stop, marked as unconfirmed —
+    removing a real place on a misread source is worse than keeping a doubtful one.
+    """
+    towns = places.town_words(destination)
+    out = []
+    for claim in claims or []:
+        ev = next((e for e in evidence.values()
+                   if places.same_place(claim["venue"], e["venue"],
+                                        towns | places.town_words(e["town"]))), None)
+        source = next((s for s in (ev or {}).get("sources", []) if s["url"] == claim["url"]),
+                      None)
+        if not source or _unreliable(source["url"]):
+            continue
+        found = ev.get("address") or {}
+        if found.get("operating") is True:
+            continue
+        here = towns | places.town_words(ev["town"])
+        text = " ".join(places.tokens(f"{source['title']} {source['content']}"))
+        quote = " ".join(places.tokens(claim["quote"]))
+        if len(quote) < 15 or quote not in text or not places.mentions(ev["venue"], text, here):
+            continue
+        now = (claim.get("now") or "").strip()
+        if _PERMANENT_CHANGE.search(quote):
+            change = "closed"
+        elif now and _REUSE.search(quote) and _different_occupant(now, ev, found, quote, here):
+            change = "replaced"
+        else:
+            continue
+        listed = [n for n in found.get("others", [])
+                  if now and (places.name_matches(now, n, here) or places.name_matches(n, now, here))]
+        out.append({"venue": ev["venue"], "url": source["url"], "title": source["title"],
+                    "quote": claim["quote"], "change": change, "now": now,
+                    "now_on_map": listed[0] if listed else "",
+                    "address": found.get("label", "") if listed else ""})
+    return out
+
+
+def _different_occupant(now, ev, found, quote, towns):
+    """True when `now` is a different kind of place from the venue, and either the map lists
+    it at the venue's address or the quote names it."""
+    wanted = places.required_kinds(ev["venue"], towns)
+    theirs = places.required_kinds(now, towns)
+    if not wanted or not theirs or theirs & wanted:
+        return False         # "modern architecture replaced the old market": still a market
+    on_map = any(places.name_matches(now, n, towns) or places.name_matches(n, now, towns)
+                 for n in found.get("others", []))
+    return on_map or places.mentions(now, quote, towns)
+
+
+def _remove_closed(plan, closed, destination=""):
+    """The plan without stops a verified source says have closed, or journeys to them."""
+    if not closed:
+        return plan
+    towns = places.town_words(destination)
+
+    def gone(venue):
+        return bool(venue) and any(
+            places.same_place(venue, c["venue"], towns | places.town_words(c.get("town")))
+            for c in closed)
+
+    days = []
+    for day in plan.get("days", []):
+        items = []
+        for item in day.get("items", []):
+            if gone(item.get("venue")):
+                continue
+            if gone(item.get("venue_from")):
+                item = {**item, "venue_from": ""}
+            items.append(item)
+        days.append({**day, "items": items})
+    return {**plan, "days": days,
+            "total_cost_eur": sum(i.get("cost_eur", 0) for d in days for i in d["items"])}
+
+
+def _closure_note(closure):
+    host = (urllib.parse.urlparse(closure["url"]).hostname or "").removeprefix("www.")
+    note = (f"Left out {closure['venue']}: {closure['title'] or host} ({host}) says it has "
+            "closed or changed use.")
+    if closure.get("now_on_map") and closure.get("address"):
+        note += f" The map now lists {closure['now_on_map']} at {closure['address']}."
+    return note
+
+
+def _days_phrase(numbers):
+    if len(numbers) == 1:
+        return f"day {numbers[0]}"
+    return "days " + ", ".join(str(n) for n in numbers[:-1]) + f" and {numbers[-1]}"
+
+
+def _flag_partial(plan, prof):
+    """Record on the plan, in place, which requested days it has no plan for.
+
+    In place so the state every branch saves carries the flag, and the itinerary says it is
+    partial each time it is shown. Returns the missing day numbers.
+    """
+    missing = audit.missing_days(plan, prof)
+    if missing:
+        plan["partial"] = True
+        plan["missing_days"] = missing
+    else:
+        plan.pop("partial", None)
+        plan.pop("missing_days", None)
+    return missing
+
+
+def _carry_unconfirmed(old_plan, new_plan, days=None):
+    """Keep the unconfirmed mark on stops that come through a fix or an edit unchanged.
+
+    Matched by venue, so an item the edit replaced does not inherit the mark of the one it
+    replaced, and one the model rewrote around the same venue keeps it. `days` limits this to
+    the days that were rebuilt; the others came through as they were, mark included.
+    """
+    marked = {_plain(i.get("venue")) for d in old_plan.get("days", [])
+              for i in d.get("items", []) if i.get("unconfirmed") and i.get("venue")}
+    notes = {_plain(i.get("venue")): i["address_note"] for d in old_plan.get("days", [])
+             for i in d.get("items", []) if i.get("address_note") and i.get("venue")}
+    out = []
+    for day in new_plan.get("days", []):
+        if days is not None and day.get("day") not in days:
+            out.append(day)
+            continue
+        items = []
+        for item in day.get("items", []):
+            item = {k: v for k, v in item.items() if k not in ("unconfirmed", "address_note")}
+            key = _plain(item.get("venue"))
+            if item.get("venue") and key in marked:
+                item["unconfirmed"] = True
+            if item.get("venue") and key in notes:
+                item["address_note"] = notes[key]
+            items.append(item)
+        out.append({**day, "items": items})
+    return {**new_plan, "days": out}
 
 
 def _prices_for(prof):
@@ -739,15 +1254,16 @@ MAX_VENUE_KM = int(os.environ.get("MAX_VENUE_KM", "150"))
 
 
 def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
-          forecast=None, prices=None, hours_seen=None, coords_seen=None, city_coords=None):
+          forecast=None, prices=None, hours_seen=None, coords_seen=None, city_coords=None,
+          lookups=None):
     usage.set_module("ReAct Planner")
     sys = (
         "You are the ReAct Planner for a trip. Work in a Thought -> Action -> Observation loop.\n"
         "Tools:\n" + TOOL_CATALOG + "\n\n"
         "On EACH turn return ONLY JSON, one of:\n"
         '  {"thought":"...","tool":"<tool_name>","tool_input":{...}}\n'
-        '  {"thought":"...","done":true,"draft_plan":{"days":[{"day":1,"title":"...","items":['
-        '{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
+        '  {"thought":"...","done":true,"draft_plan":{"days":[{"day":1,"title":"...","town":"",'
+        '"items":[{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
         '"cost_eur":0,"note":"..."}]}],"total_cost_eur":0}}\n\n'
         'FIELDS\n'
         '- venue: the exact searchable name of the place ("Charles Bridge", "Karlstejn '
@@ -786,9 +1302,10 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
         "choose\" priced at 0 is not a plan; a train or taxi to an airport always costs "
         "something.\n"
         "- Note anything needing advance booking or timed entry.\n"
-        "- Check opening hours with maps_tool for the few timed sites where it matters. "
-        "open_hours null means UNKNOWN: write the note for the traveller (\"check opening "
-        "hours before you go\") and never mention tools or lookups.\n"
+        "- town: the day's town (a day trip's town); use it as maps_tool near. A match "
+        "confirms place and location only. Act on a no_match as it says; omit a place a "
+        "reliable source says closed or changed use. open_hours null = unknown: say "
+        "\"check opening hours before you go\"; never mention tools or lookups.\n"
         "Costs are per person. Keep the plan realistic for the stated budget and pace.\n"
     )
     user = "Traveller profile:\n" + json.dumps(schemas.compact_profile(prof), ensure_ascii=False)
@@ -904,19 +1421,30 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
                                             "draft_plan built on what you already know.")}
             else:
                 failures[0] = 0
+                # Only a confirmed match leaves anything behind. A no_match carries no hours
+                # or coordinates by design: they would belong to some other place.
                 _remember_hours(hours_seen, observation, coords_seen)
-                for result in (observation.get("results") or []
-                               if isinstance(observation, dict) else []):
-                    if isinstance(result, dict) and result.get("name"):
-                        if _in_region(city_coords, result):
-                            venues_seen.append(result["name"])
-                        else:
-                            obs.log("venue_out_of_region", run_id=run_id,
-                                    venue=result.get("name"))
+                place = _matched_place(observation)
+                if place:
+                    if _in_region(city_coords, place):
+                        venues_seen.append(place["name"])
+                    else:
+                        obs.log("venue_out_of_region", run_id=run_id, venue=place["name"])
+            # Every map lookup's outcome, so the delivered plan can say which stops were
+            # tried and could not be confirmed. A repeated call ignored above has no status
+            # and records nothing; the first attempt's outcome stands.
+            status = observation.get("status") if isinstance(observation, dict) else None
+            if tool == "maps_tool" and status in ("match", "no_match", "error") \
+                    and observation.get("error_type") != "bad_input" and lookups is not None:
+                lookups.append({"query": observation.get("query") or "",
+                                "near": observation.get("near") or "",
+                                "status": status,
+                                "name": (observation.get("place") or {}).get("name") or ""})
             _trace(steps, "ReAct Planner",
                    {"thought": (turn or {}).get("thought"), "tool": tool, "tool_input": tool_input},
                    {"observation": observation})
-            obs.log("tool", run_id=run_id, tool=tool, ok=bool(observation.get("ok")))
+            obs.log("tool", run_id=run_id, tool=tool, ok=bool(observation.get("ok")),
+                    status=status)
         else:  # invalid turn — nudge without crashing; still bounded by the loop
             observation = {"ok": False, "note": "Your last message was not a valid action. Return a tool "
                                                 'call or {"done":true,"draft_plan":{...}} as a JSON object.'}
@@ -981,6 +1509,10 @@ def _apply_patch(plan, patch):
             continue                      # no usable items; leave the original day alone
         merged = dict(one["days"][0])
         merged["day"] = num               # index-based numbering must not clobber the target
+        # The day's town survives the edit unless the editor moved the day somewhere else:
+        # a day trip to Eger is still one after its lunch is changed.
+        if not merged.get("town") and by_day.get(num, {}).get("town"):
+            merged["town"] = by_day[num]["town"]
         by_day[num] = merged
         changed.append(num)
     days = [by_day[k] for k in sorted(by_day)]
@@ -995,7 +1527,9 @@ def _apply_patch(plan, patch):
     # about activities on the days this patch changed.
     if base.get("advice"):
         out["advice"] = base["advice"]
-    return out, sorted(changed)
+    # A stop the planner could not confirm is no more confirmed for having been edited
+    # around. Recomputed by venue on the changed days, whatever the editor copied.
+    return _carry_unconfirmed(base, out, days=set(changed)), sorted(changed)
 
 
 def _edit_plan(prof, plan, conversation, steps, run_id=None):
@@ -1009,7 +1543,8 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
     sys = (
         "You are the Plan Editor. You are given an existing trip itinerary as JSON and the "
         "traveller's requested change. Apply ONLY that change.\n"
-        'Return ONLY JSON: {"thought":"...","days":[{"day":2,"title":"...","items":['
+        'Return ONLY JSON: {"thought":"...","days":[{"day":2,"title":"...","town":"...",'
+        '"items":['
         '{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
         '"cost_eur":0,"note":"..."}]}],'
         '"summary":"one line describing what you changed",'
@@ -1024,6 +1559,7 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
         "the name, and state no opening time, price or facility the itinerary does not "
         "already give.\n"
         "- Keep the same day numbers. Do not renumber, add, or drop days.\n"
+        "- Keep each changed day's town unless the change moves the day to another town.\n"
         "- Costs are per person in EUR for the whole trip.\n"
         "- If the request cannot be satisfied, return an empty days list and explain in summary.\n"
         '- "tips": one entry per listed travel tip (an empty list when none are listed). '
@@ -1074,9 +1610,7 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
 def _plain(text):
     """Casefolded, accent-free, single-spaced: "Gellért Hill" and "gellert  hill" match.
     A typographic apostrophe is folded to a plain one, as models write either."""
-    decomposed = unicodedata.normalize("NFKD", (text or "").replace("’", "'"))
-    return " ".join("".join(c for c in decomposed if not unicodedata.combining(c))
-                    .casefold().split())
+    return places.plain(text)
 
 
 def _tip_links(tip, plan, destination=""):
@@ -1187,7 +1721,7 @@ def _answer_question(prof, plan, conversation, steps, run_id=None):
 
 
 # ---------- Module: Reflection Layer ----------
-def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None):
+def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None, closures=None):
     usage.set_module("Reflection Layer")
     sys = (
         "You are the Reflection Layer (critic). Check the draft itinerary against the profile for: "
@@ -1200,7 +1734,10 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None):
         "religious services, festivals — is ADVISORY, not a defect.\n"
         "- The planner cannot verify live ticket prices or real-time opening hours. Price drift "
         "and booking availability are advisory too.\n"
-        'Return ONLY JSON: {"verdict":"PASS"|"FAIL","must_fix":[...],"be_aware":[...],"fixes":[...]}\n'
+        'Return ONLY JSON: {"verdict":"PASS"|"FAIL","must_fix":[...],"be_aware":[...],'
+        '"fixes":[...],"closed":[...]}\n'
+        "- closed: [] unless the message lists stops not confirmed as operating; then follow "
+        "its rules for them. A closed stop is not a must_fix.\n"
         "- must_fix: concrete defects the planner could and should correct — impossible timing, a "
         "site scheduled before it opens, badly unbalanced days, geography that does not work, a "
         "total that breaks the stated budget.\n"
@@ -1230,6 +1767,20 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None):
                  "itinerary: put it in must_fix only if it is really wrong, and ignore it "
                  "if the plan already accounts for it:\n"
                  + json.dumps(suspect, ensure_ascii=False))
+    if closures:
+        # Stops no map lookup confirmed, with web sources on whether they still operate.
+        # The critic only reads; what it reports is checked against the sources in code
+        # (_verified_closures) before anything is removed.
+        user += ("\n\nThese stops could not be confirmed as operating. Read the sources given "
+                 "for each, and what the map lists at its address where shown. If a source "
+                 "states plainly that the venue has permanently closed, or that something else "
+                 "now occupies its building, add {\"venue\":...,\"url\":<that source's url>,"
+                 '"quote":<its exact words>,"now":<what operates there now, if the source '
+                 'says>} to a "closed" list in your JSON. Temporary closures, renovation, '
+                 "opening days, and a part of the venue closing (one stall, its restaurant) do "
+                 "not count. If unsure, leave it out: the stop stays, marked. Do not put these "
+                 "in must_fix.\n"
+                 + json.dumps(closures, ensure_ascii=False))
     msgs = [{"role": "system", "content": sys},
             {"role": "user", "content": user}]
     # A reasoning model reviewing a whole plan needs room: too small a completion budget is
@@ -1256,8 +1807,12 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None):
     if verdict["must_fix"]:
         verdict["verdict"] = "FAIL"
     obs.log("reflected", run_id=run_id, verdict=verdict["verdict"],
-            must_fix=len(verdict["must_fix"]), be_aware=len(verdict["be_aware"]))
-    _trace(steps, "Reflection Layer", {"profile": prof, "draft": draft}, verdict)
+            must_fix=len(verdict["must_fix"]), be_aware=len(verdict["be_aware"]),
+            closed_claims=len(verdict["closed"]))
+    prompt = {"profile": prof, "draft": draft}
+    if closures:
+        prompt["unconfirmed_stops"] = closures
+    _trace(steps, "Reflection Layer", prompt, verdict)
     return verdict
 
 
@@ -1384,6 +1939,9 @@ def _with_map_links(plan, destination, coords=None):
     return out
 
 
+UNCONFIRMED_LINE = "_Not confirmed on the map — check that it exists before you go._"
+
+
 def _render_plan(prof, plan, coords=None):
     """Render the plan as Markdown, in code, from the plan alone.
 
@@ -1396,6 +1954,11 @@ def _render_plan(prof, plan, coords=None):
     plan = _with_map_links(plan, prof.get("destination", ""), coords)
     dest = prof.get("destination") or "your destination"
     out = [f"# {prof.get('days', '')}-day itinerary — {dest}".strip(), ""]
+    missing = plan.get("missing_days") or []
+    if missing:
+        # Said under the title, before any day, so a partial plan cannot be read as whole.
+        verb = "is" if len(missing) == 1 else "are"
+        out += [f"**Partial itinerary — {_days_phrase(missing)} {verb} missing.**", ""]
     for day in plan.get("days", []):
         items = day.get("items", [])
         title = f" — {day['title']}" if day.get("title") else ""
@@ -1407,6 +1970,13 @@ def _render_plan(prof, plan, coords=None):
             out.append(f"- {time_part}{link}")
             if it.get("note"):
                 out.append(f"  - {it['note']}")
+            # The planner tried to confirm this place on the map and could not, and kept it.
+            # Said next to the stop, so it does not read as checked like the rest.
+            if it.get("unconfirmed"):
+                out.append(f"  - {UNCONFIRMED_LINE}")
+            # On the map, but the map lists something else operating at its address.
+            if it.get("address_note"):
+                out.append(f"  - _{it['address_note']}_")
             # The name already links to the directions when this is a leg; repeating the URL
             # on the detail line would be the same link twice on one bullet.
             # An item nobody priced is not an item that costs nothing. Saying "€0" about a
@@ -1496,6 +2066,8 @@ def _format_llm(prof, plan, steps, run_id=None, warnings=None, coords=None, dead
         "- Start each bullet with the time in bold, then the name: **09:00** — [Name](url)\n"
         "- The tip, duration and cost go on indented sub-lines under that bullet. Write the tip "
         "as a plain sentence with NO \"Tip:\" label — the reader can see it is a tip.\n"
+        "- An item with unconfirmed: true gets one more sub-line, exactly: "
+        f"{UNCONFIRMED_LINE}\n"
         "Costs are per person. End with a per-day and grand total cost. Be concise."
     )
     msgs = [{"role": "system", "content": sys},
@@ -1688,8 +2260,8 @@ def _reverify_open_issues(old_plan, new_plan, prof):
     clears a warning about day 1. It used to: the revision showed none of the plan's open
     issues, so a gap still in the saved itinerary vanished from the screen.
     """
-    before = set(audit.check_schedule(old_plan, prof))
-    after = audit.check_schedule(new_plan, prof)
+    before = set(_computed_defects(old_plan, prof))
+    after = _computed_defects(new_plan, prof)
     kept = [i for i in _open_issues(old_plan) if i not in before or i in after]
     added = [d for d in after if d not in before]
     issues = list(dict.fromkeys(kept + added))
@@ -1717,6 +2289,9 @@ def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=N
     time it is, not only on the turn that produced them — then renders the plan. `lead` is
     an optional line above the itinerary.
     """
+    # Every branch that shows an itinerary comes through here, so every one says when days
+    # are missing — after a new plan, an edit, or a "continue".
+    _flag_partial(plan, prof)
     warnings.extend(i for i in _open_issues(plan) if i not in warnings)
     notes = list(notes or [])
     notes.extend(t for t in _advice(plan) if t not in notes)
@@ -1780,7 +2355,7 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
         obs.log("resume_fix_failed", run_id=run_id)
         fixed, remaining, notes = plan, list(outstanding), []
     else:
-        computed = audit.check_schedule(fixed, prof)
+        computed = _computed_defects(fixed, prof)
         if _expired(deadline):
             remaining, notes = computed, []
         else:
@@ -1795,7 +2370,7 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
                 obs.log("resume_review_failed", run_id=run_id)
                 remaining, notes = computed, []
 
-    fixed = dict(fixed)
+    fixed = _carry_unconfirmed(plan, fixed)
     if remaining:
         fixed["open_issues"] = list(dict.fromkeys(remaining))
         warnings.extend(fixed["open_issues"])
@@ -1978,6 +2553,7 @@ def _run_turn(user_prompt, steps, state=None):
     # Filled in by maps_tool observations during planning; consumed by the hours check and
     # the travel-time pass, so neither has to look up what we already fetched.
     hours_seen, coords_seen = {}, {}
+    lookups = []        # every map lookup's outcome; see _mark_unconfirmed
     if coords is None:
         warnings.append(f'Could not locate "{prof["destination"]}" — it may be invalid or the '
                         "itinerary may be generic.")
@@ -1985,7 +2561,12 @@ def _run_turn(user_prompt, steps, state=None):
     forecast, prices = _forecast_for(prof, coords), _prices_for(prof)
     draft = _plan(prof, steps, run_id=run_id, deadline=deadline,
                   forecast=forecast, prices=prices, hours_seen=hours_seen,
-                  coords_seen=coords_seen, city_coords=coords)
+                  coords_seen=coords_seen, city_coords=coords, lookups=lookups)
+    # Stops the planner did not look up are looked up now, before the travel times and the
+    # review use the draft; stops still unconfirmed get web sources for the reviewer.
+    evidence, judged, removed = {}, set(), []
+    destination = prof.get("destination") or ""
+    _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id, deadline)
     notes = []          # advisory travel tips; shown apart from the defect warnings
     tips = []           # the critic's share of `notes`, saved with the plan as `advice`
     unresolved = []     # defects being shipped rather than fixed; see _unfixed() below
@@ -2011,8 +2592,7 @@ def _run_turn(user_prompt, steps, state=None):
             draft, legs_fixed = _apply_travel_times(draft, prof, coords_seen, run_id)
             if legs_fixed:
                 notes.append(f"Travel times for {legs_fixed} legs are measured, not estimated.")
-        found = audit.check_schedule(draft, prof) + \
-            audit.check_opening_hours(draft, hours_seen)
+        found = _computed_defects(draft, prof, hours_seen)
         # Costs go down the weaker channel. Live prices were handed to the planner but
         # nothing proves it used them, and an item at EUR0 is the shape of having ignored
         # them — it is also the shape of a genuinely free one, which is why this is put to
@@ -2029,12 +2609,31 @@ def _run_turn(user_prompt, steps, state=None):
             break
         # A review that fails must not take the plan with it. The draft is already valid;
         # losing the whole turn because the critic timed out is the worst possible trade.
+        closures = _closure_candidates(draft, evidence, judged)
         try:
-            v = _reflect(prof, draft, steps, run_id, found=found, suspect=suspect)
+            v = _reflect(prof, draft, steps, run_id, found=found, suspect=suspect,
+                         closures=closures)
         except (CallLimitExceeded, Exception):
             obs.log("review_failed", run_id=run_id)
             _unfixed(found)
             break
+        judged.update(_plain(x["venue"]) for x in closures)
+        # A stop is removed only on a claim that survives checking against its source.
+        gone = _verified_closures(v.get("closed"), evidence, destination)
+        if v.get("closed"):
+            obs.log("closure_claims", run_id=run_id,
+                    claimed=[x["venue"] for x in v["closed"]],
+                    verified=[g["venue"] for g in gone])
+        if gone:
+            draft = _remove_closed(draft, gone, destination)
+            removed.extend(gone)
+            notes.extend(_closure_note(g) for g in gone)
+            # Removing a stop can leave a hole or an empty day. Those go to the fix like any
+            # other computed defect, rather than shipping unnoticed behind a PASS.
+            v["must_fix"].extend(d for d in _computed_defects(draft, prof, hours_seen)
+                                 if d not in v["must_fix"])
+            if v["must_fix"]:
+                v["verdict"] = "FAIL"
         notes.extend(v["be_aware"])   # kept even on PASS — these are useful, not failures
         tips.extend(v["be_aware"])
         if v["verdict"] == "PASS":
@@ -2047,8 +2646,7 @@ def _run_turn(user_prompt, steps, state=None):
         if c == MAX_REFLECT_CYCLES - 1 or _expired(deadline):
             # The re-planned draft may have fixed some of these. Re-run the free checks so
             # the traveller is only warned about defects that are still there.
-            still_wrong = set(audit.check_schedule(draft, prof)
-                              + audit.check_opening_hours(draft, hours_seen))
+            still_wrong = set(_computed_defects(draft, prof, hours_seen))
             v["must_fix"] = [m for m in v["must_fix"]
                              if m in still_wrong or not _is_computed_defect(m)]
             # Out of cycles or time — deliver best effort, but say so. A FAIL carrying
@@ -2070,26 +2668,49 @@ def _run_turn(user_prompt, steps, state=None):
             break
         # Same for the fix: if it cannot finish, keep the draft we already have.
         previous_draft = draft
+        feedback = {"issues": v["must_fix"], "fixes": v["fixes"]}
+        if removed:
+            feedback["closed_do_not_add_back"] = [g["venue"] for g in removed]
         try:
-            draft = _plan(prof, steps, draft=previous_draft,
-                          feedback={"issues": v["must_fix"], "fixes": v["fixes"]},
+            draft = _plan(prof, steps, draft=previous_draft, feedback=feedback,
                           run_id=run_id, deadline=deadline, forecast=forecast,
-                          prices=prices, hours_seen=hours_seen, coords_seen=coords_seen)
+                          prices=prices, hours_seen=hours_seen, coords_seen=coords_seen,
+                          lookups=lookups)
         except Exception:
             obs.log("fix_failed", run_id=run_id)
             draft = previous_draft
             _unfixed(v["must_fix"])
             break
+        # A fix may bring a closed stop back or add new ones: the first is undone whatever
+        # the planner wrote, the second are looked up like the first draft's.
+        draft = _remove_closed(draft, removed, destination)
+        _check_places(draft, prof, lookups, evidence, hours_seen, coords_seen, run_id,
+                      deadline)
 
     # Recorded on the plan, not just announced in the reply. The caveat above the itinerary
     # tells the traveller what is still wrong; this is what lets them then say "continue"
     # and have the agent act on it, and it survives being stored and reloaded.
     if unresolved:
         draft["open_issues"] = list(dict.fromkeys(unresolved))
+    # A tip about a stop that was left out as closed would send the traveller to it anyway.
+    if removed:
+        gone_names = [_plain(g["venue"]) for g in removed]
+        tips = [t for t in tips if not any(g in _plain(t) for g in gone_names)]
+        notes = [n for n in notes
+                 if n.startswith("Left out ") or not any(g in _plain(n) for g in gone_names)]
     # Saved with the plan so they are shown again with it after an edit. The travel-times
     # line is left out: it describes this turn's measurement, not the trip.
     if tips:
         draft["advice"] = list(dict.fromkeys(tips))
+    # After the last fix, so the marks describe the plan that is delivered and saved.
+    draft, unconfirmed = _mark_unconfirmed(draft, lookups, prof, evidence)
+    obs.log("places_checked", run_id=run_id, lookups=len(lookups),
+            by_planner=sum(1 for lk in lookups if lk.get("by") != "check"),
+            by_check=sum(1 for lk in lookups if lk.get("by") == "check"),
+            matched=sum(1 for lk in lookups if lk["status"] == "match"),
+            no_match=sum(1 for lk in lookups if lk["status"] == "no_match"),
+            errors=sum(1 for lk in lookups if lk["status"] == "error"),
+            kept_unconfirmed=unconfirmed, removed_closed=[g["venue"] for g in removed])
     response = _deliver(prof, draft, steps, run_id, deadline, warnings, notes, coords)
     obs.log("run_end", run_id=run_id, branch="plan", steps=len(steps), warnings=len(warnings))
     return {"response": response, "steps": steps,

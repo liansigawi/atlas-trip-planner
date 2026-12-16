@@ -30,11 +30,18 @@ def _default_scripted_chat(planner_reply=None, formatter_reply="# Itinerary\n- 0
     output); `qa_reply` is what the Itinerary Q&A module returns.
     """
     intake_obj = intake if intake is not None else _CONFIRMED_INTAKE
+    # One item per day for the confirmed profile's two days. A one-day plan for a two-day
+    # trip is now caught as a missing day, which is right, but not what these tests test.
     done_plan = json.dumps({
         "thought": "done", "done": True,
-        "draft_plan": {"days": [{"day": 1, "title": "Day 1", "items": [
-            {"time": "09:00", "name": "Visit", "duration_min": 90, "cost_eur": 5, "note": "tip"}]}],
-            "total_cost_eur": 5},
+        "draft_plan": {"days": [
+            {"day": 1, "title": "Day 1", "items": [
+                {"time": "09:00", "name": "Visit", "duration_min": 90, "cost_eur": 5,
+                 "note": "tip"}]},
+            {"day": 2, "title": "Day 2", "items": [
+                {"time": "10:00", "name": "Garden walk", "duration_min": 90, "cost_eur": 5,
+                 "note": "tip"}]}],
+            "total_cost_eur": 10},
     })
     # A patch that rewrites day 2 only — days the patch omits must survive untouched.
     default_patch = json.dumps({

@@ -142,6 +142,40 @@ def check_schedule(plan, profile=None):
     return problems
 
 
+def check_days(plan, profile=None):
+    """Every requested day exactly once. Returns defects, one per day at fault.
+
+    Observed: a 3-day Budapest trip came back with day 1 only, and the review passed it —
+    nothing compared the days in the plan with the days asked for. A day with no activities
+    counts as missing. Each defect starts "Day N:", so it is re-verified like the timing
+    defects after a fix.
+    """
+    total = int((profile or {}).get("days") or 0)
+    if total < 1:
+        return []
+    counts = {}
+    for day in plan.get("days", []):
+        if day.get("items"):
+            counts[day.get("day")] = counts.get(day.get("day"), 0) + 1
+    problems = []
+    for n in range(1, total + 1):
+        if not counts.get(n):
+            problems.append(f"Day {n}: missing — the trip has {total} days and the itinerary "
+                            f"has no activities for day {n}.")
+        elif counts[n] > 1:
+            problems.append(f"Day {n}: appears {counts[n]} times — each day must appear once.")
+    for n in sorted(k for k in counts if isinstance(k, int) and not 1 <= k <= total):
+        problems.append(f"Day {n}: outside the {total}-day trip.")
+    return problems
+
+
+def missing_days(plan, profile=None):
+    """Requested day numbers the plan has no activities for."""
+    total = int((profile or {}).get("days") or 0)
+    present = {d.get("day") for d in plan.get("days", []) if d.get("items")}
+    return [n for n in range(1, total + 1) if n not in present]
+
+
 def _clock_in(text):
     """Pull a clock time out of "20/8 18:30". None when there is no time of day."""
     m = re.search(r"\b(\d{1,2})[:.](\d{2})\b", text or "")

@@ -392,12 +392,26 @@ def validate_draft_plan(obj):
             item["cost_eur"] = max(0, _as_int(io.get("cost_eur"), 0)) if amount is not None else 0
             if amount is None:
                 item["cost_missing"] = True
+            # A map lookup tried this place and could not confirm it. Kept with the item so
+            # the itinerary still says so after the plan is stored and reloaded.
+            if io.get("unconfirmed") is True:
+                item["unconfirmed"] = True
+            # On the map, but the map lists something else operating at its address.
+            note = clean_text(io.get("address_note"))
+            if note:
+                item["address_note"] = note
             items_out.append(item)
-        days_out.append({
+        day_out = {
             "day": _as_int(d.get("day"), i + 1),
             "title": clean_text(d.get("title")),
             "items": items_out,
-        })
+        }
+        # Where the day is spent, when the planner says: on a day trip, the other town.
+        # Stops are checked on the map around it rather than around the trip's base.
+        town = clean_text(d.get("town"))
+        if town:
+            day_out["town"] = town
+        days_out.append(day_out)
 
     if not any(day["items"] for day in days_out):
         return None
@@ -416,6 +430,13 @@ def validate_draft_plan(obj):
     advice = [t for t in (clean_text(x) for x in _as_list(o.get("advice"))) if t]
     if advice:
         out["advice"] = advice
+    # Requested days the itinerary has no plan for. Kept so a stored plan still says it is
+    # partial when it is shown again.
+    missing = sorted({n for n in (_as_int(x, 0) for x in _as_list(o.get("missing_days")))
+                      if n > 0})
+    if missing:
+        out["partial"] = True
+        out["missing_days"] = missing
     return out
 
 
@@ -487,10 +508,21 @@ def validate_verdict(obj):
         must_fix = [_as_str(x) for x in _as_list(o.get("issues"))]
     must_fix = [t for t in (clean_text(x) for x in must_fix) if t]
     be_aware = [t for t in (_tidy_advisory(clean_text(x)) for x in be_aware) if t]
+    # Stops the critic judged closed or changed use from the web sources it was shown. Only
+    # a claim: the orchestrator checks each quote against its source before acting on it.
+    closed = []
+    for x in _as_list(o.get("closed")):
+        c = as_obj(x)
+        entry = {k: _as_str(c.get(k)).strip() for k in ("venue", "url", "quote")}
+        if all(entry.values()):
+            # What operates there now, when the source says: a replacement, not a closure.
+            entry["now"] = _as_str(c.get("now")).strip()
+            closed.append(entry)
     return {
         "verdict": verdict,
         "must_fix": must_fix,
         "be_aware": be_aware,
         "issues": must_fix + be_aware,
         "fixes": [_as_str(x) for x in _as_list(o.get("fixes"))],
+        "closed": closed,
     }

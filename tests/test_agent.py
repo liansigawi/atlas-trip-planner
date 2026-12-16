@@ -515,22 +515,30 @@ def test_slow_real_tools_cannot_starve_the_plan(patched_agent):
 
 def test_maps_tool_makes_at_most_two_http_calls(monkeypatch):
     """Details were fetched for every hit: four round trips per lookup, ~24s of network for
-    one venue. Only the best match gets a details call now."""
+    one venue. Only a confirmed match gets a details call now, and the town is located once
+    per process rather than once per lookup."""
     from agent import tools
     monkeypatch.setattr(tools, "GEOAPIFY_KEY", "k")
+    monkeypatch.setattr(tools, "_TOWNS", {"prague": {"lat": 50.088, "lon": 14.420,
+                                                      "name": "Prague", "country": "Czechia"}})
     seen = []
+    castle = {"name": "Prague Castle", "place_id": "p1", "lat": 50.0909, "lon": 14.4005,
+              "city": "Prague", "result_type": "amenity", "category": "tourism.sights.castle"}
 
     def fake_get(url, params):
         seen.append(url)
         if "geocode" in url:
-            return {"results": [{"name": "A", "place_id": "p1", "lat": 1, "lon": 1},
-                                {"name": "B", "place_id": "p2", "lat": 2, "lon": 2}]}
+            return {"results": [castle] if params["text"] == "Prague Castle" else []}
         return {"features": [{"properties": {"opening_hours": "Mo-Su 09:00-17:00"}}]}
 
     monkeypatch.setattr(tools, "_http_get", fake_get)
     out = tools.maps_tool(query="Prague Castle", near="Prague")
     assert len(seen) == 2, seen
-    assert out["results"][0]["open_hours"] == "Mo-Su 09:00-17:00"
+    assert out["status"] == "match" and out["place"]["open_hours"] == "Mo-Su 09:00-17:00"
+
+    seen.clear()
+    out = tools.maps_tool(query="Nowhere Hall", near="Prague")
+    assert out["status"] == "no_match" and len(seen) == 1, seen   # no details for no place
 
 
 # --- Deterministic audit is wired into the pipeline -------------------------------------
@@ -592,11 +600,31 @@ def test_forecast_is_handed_to_the_planner(patched_agent):
 def test_opening_hours_are_remembered_from_tool_observations(patched_agent):
     from agent.agent import _remember_hours
     cache = {}
-    _remember_hours(cache, {"results": [{"name": "Prague Castle", "open_hours": "Mo-Su 09:00-17:00"},
-                                        {"name": "Unknown Place", "open_hours": None}]})
+    _remember_hours(cache, {"status": "match", "query": "Prague Castle", "near": "Prague",
+                            "place": {"name": "Prague Castle",
+                                      "open_hours": "Mo-Su 09:00-17:00"}})
+    _remember_hours(cache, {"status": "match", "query": "Unknown Place", "near": "Prague",
+                            "place": {"name": "Unknown Place", "open_hours": None}})
     assert cache == {"Prague Castle": "Mo-Su 09:00-17:00"}   # unknown hours are not stored
     _remember_hours(cache, None)                              # must not raise
-    _remember_hours(None, {"results": []})
+    _remember_hours(None, {"status": "no_match"})
+
+
+def test_only_a_confirmed_match_leaves_hours_or_coordinates_behind(patched_agent):
+    """The planner was handed a New Zealand pub's details for a Budapest market. A no_match
+    carries none, and nothing from one may reach the hours check or the routing pass."""
+    from agent.agent import _remember_hours
+    hours, coords = {}, {}
+    _remember_hours(hours, {"status": "no_match", "query": "Hold Street Market",
+                            "rejected": [{"name": "Market St", "why": "in Napier"}]}, coords)
+    assert hours == {} and coords == {}
+    # A match is kept under the planner's name for the place as well as the map's.
+    _remember_hours(hours, {"status": "match", "query": "Hunyadi Square Market Budapest",
+                            "near": "Budapest",
+                            "place": {"name": "Hunyadi téri vásárcsarnok", "lat": 47.5,
+                                      "lon": 19.06, "open_hours": "Mo-Fr 06:30-18:00"}}, coords)
+    assert hours["Hunyadi Square Market"] == "Mo-Fr 06:30-18:00"
+    assert coords["Hunyadi téri vásárcsarnok"] == (47.5, 19.06)
 
 
 # --- Measured travel times --------------------------------------------------------------
@@ -927,8 +955,9 @@ def test_a_timed_out_finalize_still_returns_the_places_it_found(patched_agent):
         raise TimeoutError("finalize timed out")
 
     def fake_tool(tool, tool_input):
-        return {"ok": True, "results": [{"name": tool_input["query"],
-                                         "lat": 41.9, "lon": 12.5, "open_hours": None}]}
+        return {"ok": True, "status": "match", "query": tool_input["query"],
+                "place": {"name": tool_input["query"], "lat": 41.9, "lon": 12.5,
+                          "open_hours": None}}
 
     with patch.object(mod, "_chat_json", fake_json), \
          patch.object(mod, "run_tool", fake_tool), \
@@ -1208,8 +1237,9 @@ def test_a_provider_outage_does_not_discard_the_research(patched_agent):
         raise RuntimeError("upstream error")          # a 502 from the provider
 
     def fake_tool(tool, tool_input):
-        return {"ok": True, "results": [{"name": tool_input["query"],
-                                         "lat": 41.9, "lon": 12.5, "open_hours": None}]}
+        return {"ok": True, "status": "match", "query": tool_input["query"],
+                "place": {"name": tool_input["query"], "lat": 41.9, "lon": 12.5,
+                          "open_hours": None}}
 
     with patch.object(mod, "_chat_json", fake_json), \
          patch.object(mod, "run_tool", fake_tool):
@@ -1255,12 +1285,16 @@ def test_a_free_meal_is_put_to_the_critic_as_a_question(patched_agent, scripted_
             "total_cost_eur": 8},
     })
     seen = {}
+    # A one-day trip, as the conversation says: the plan's single day is then complete.
+    one_day = {"profile": {"days": 1, "destination": "Kyoto", "budget": "mid-range",
+                           "group": "couple", "style": "temples"},
+               "confirmed": True, "question": ""}
 
     def _chat(messages, temperature=0.3, json_mode=False, max_tokens=1200):
         sysmsg = messages[0]["content"] if messages else ""
         if "Reflection Layer" in sysmsg:
             seen["prompt"] = messages[1]["content"]
-        return scripted_chat(planner_reply=free_dinner)(
+        return scripted_chat(planner_reply=free_dinner, intake=one_day)(
             messages, temperature=temperature, json_mode=json_mode, max_tokens=max_tokens)
 
     patched_agent.install(_chat)

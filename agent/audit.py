@@ -157,6 +157,101 @@ def check_schedule(plan, profile=None):
     return problems
 
 
+# Words of a request that do not say WHAT is asked for: "spend time in cozy cafés" is cafés.
+_REQUEST_FILLER = frozenset({
+    "visit", "visiting", "see", "seeing", "enjoy", "enjoying", "spend", "spending", "time",
+    "go", "going", "do", "doing", "try", "trying", "explore", "exploring", "experience",
+    "experiencing", "have", "having", "take", "taking", "check", "out", "lots", "lot", "plenty",
+    "some", "few", "couple", "many", "more", "most", "much", "really", "maybe", "also", "want",
+    "like", "love", "would", "our", "we", "us", "my", "in", "at", "of", "the", "a", "an", "and",
+    "to", "for", "with", "on", "during", "around", "into", "from", "any", "little", "bit", "by",
+    "near", "good", "great", "nice", "cozy", "cosy", "cute", "lovely", "beautiful", "best",
+    "amazing", "local", "traditional", "authentic", "typical", "famous", "popular", "real",
+    "relaxing", "relaxed", "quiet", "lively", "fun", "interesting", "special", "different",
+    "various", "day", "days", "trip", "place", "places", "things", "activities", "spots",
+    "well", "hear", "listen", "watch", "live", "soak", "along", "across", "through"})
+# Words that ask for the same thing.
+_REQUEST_SYNONYMS = (
+    {"cafe", "coffee", "coffeehouse", "coffeeshop"},
+    {"food", "eat", "eating", "cuisine", "dining", "dine", "restaurant", "meal", "dish",
+     "gastronomy"},
+    {"drink", "wine", "beer", "cocktail", "bar", "pub"},
+    {"bath", "spa"}, {"cruise", "boat"}, {"night", "evening", "nighttime"},
+    {"christmas", "advent", "xmas"})
+_FOOD_WORDS = _REQUEST_SYNONYMS[0] | _REQUEST_SYNONYMS[1] | _REQUEST_SYNONYMS[2]
+
+
+def _stem(word):
+    """A plural's singular: "markets" -> "market"; "Christmas" is not one."""
+    return (word[:-1] if len(word) > 3 and word.endswith("s")
+            and word[-2:] not in ("as", "is", "ss", "us") else word)
+
+
+def _kind(word):
+    """The kind of place a word names, in either number ("churches", "castle")."""
+    from . import places
+    return places.kind_of(word) or (places.kind_of(word[:-1]) if len(word) > 5 else None)
+
+
+def _request_parts(request, towns=()):
+    """What a request names, as sets of words: "visit Christmas markets and thermal baths" is
+    [{christmas, market}, {thermal, bath}]. Parts that name nothing in particular are left
+    out, so "relaxed sightseeing days" asks for nothing that can be checked."""
+    from . import places
+    parts = []
+    for part in re.split(r"\s+and\s+|[,;/&+]", request or "", flags=re.IGNORECASE):
+        words = {_stem(w) for w in places.tokens(part)
+                 if w not in _REQUEST_FILLER and w not in towns}
+        if words - {"sightseeing"}:
+            parts.append(words)
+    return parts
+
+
+def _asks_same(word, have):
+    """Whether one of an item's words says what a request's word does."""
+    from . import places
+    group = next((g for g in _REQUEST_SYNONYMS if word in g), {word})
+    kind = _kind(word)
+    return any(h in group or places._same_word(word, h) or (kind and _kind(h) == kind)
+               for h in have)
+
+
+def _serves(item, words):
+    """Whether an item is what `words` ask for. Its label and venue must say so; its note
+    counts only for food and drink ("relax in a café"), since a note also mentions what is
+    merely nearby ("dinner near the Christmas market"). Of three words or more one may be
+    missing: a "Danube cruise" is the "Danube river cruise"."""
+    from . import places
+    text = f"{item.get('name') or ''} {item.get('venue') or ''}"
+    if words & _FOOD_WORDS:
+        text += f" {item.get('note') or ''}"
+        if is_meal(item.get("name")):
+            text += " food"
+    have = {_stem(w) for w in places.tokens(text)}
+    missing = [w for w in words if not _asks_same(w, have)]
+    return len(missing) <= (1 if len(words) >= 3 else 0)
+
+
+def serves_request(item, request, towns=()):
+    """Whether an item is part of what a request asks for, food and drink aside."""
+    return any(_serves(item, words) for words in _request_parts(request, towns)
+               if not words & _FOOD_WORDS)
+
+
+def check_requests(plan, requests, towns=()):
+    """A defect for each thing the traveller asked for that no day has.
+
+    Observed: "We want to visit Christmas markets" was summarised as an interest in "food,
+    culture", and a seven-day December itinerary came back with two food markets and no
+    Christmas market. Nothing compared the plan with the request.
+    """
+    items = [i for d in plan.get("days", []) for i in d.get("items", [])]
+    return [f'You asked for "{request}", but nothing in the itinerary is scheduled for it.'
+            for request in dict.fromkeys(requests or [])
+            if any(not any(_serves(i, words) for i in items)
+                   for words in _request_parts(request, towns))]
+
+
 def check_days(plan, profile=None):
     """Every requested day exactly once. Returns defects, one per day at fault.
 

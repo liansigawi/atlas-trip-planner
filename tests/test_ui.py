@@ -249,3 +249,14 @@ def test_markdown_and_banner_lists_show_their_bullets(page):
     }""")
     assert styles["mdType"] == "disc" and styles["mdDisplay"] == "list-item"
     assert styles["bannerType"] == "disc" and styles["bannerDisplay"] == "list-item"
+
+
+def test_a_long_confirmation_card_still_reaches_the_agent(page):
+    """Agent turns over 700 characters are cut to "[delivered an itinerary…]". A card listing
+    several requests and assumptions is longer, and cut, the "yes" after it confirmed nothing."""
+    card = "**Here's your trip so far**\n" + "- **You asked for:** a long list\n" * 30 \
+        + "\nDoes this look right? Reply **yes** to start planning."
+    sent = page.evaluate("t => forTranscript({role: 'agent', text: t})", card)
+    assert len(card) > 700 and sent == "Agent: " + card
+    plan = page.evaluate("t => forTranscript({role: 'agent', text: t})", "# 7-day itinerary\n" * 60)
+    assert plan.startswith("Agent: [delivered an itinerary")

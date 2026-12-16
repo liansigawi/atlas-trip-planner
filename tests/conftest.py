@@ -39,7 +39,7 @@ def _default_scripted_chat(planner_reply=None, formatter_reply="# Itinerary\n- 0
                 {"time": "09:00", "name": "Visit", "duration_min": 90, "cost_eur": 5,
                  "note": "tip"}]},
             {"day": 2, "title": "Day 2", "items": [
-                {"time": "10:00", "name": "Garden walk", "duration_min": 90, "cost_eur": 5,
+                {"time": "10:00", "name": "Temple garden", "duration_min": 90, "cost_eur": 5,
                  "note": "tip"}]}],
             "total_cost_eur": 10},
     })

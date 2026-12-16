@@ -665,14 +665,16 @@
   // is the DIALOGUE: enough for intake to work out the stage and what the user is asking
   // for. Collapsing a delivered itinerary to a one-line marker is safe *because* the agent
   // still holds the real plan; doing this without server-side state would have destroyed
-  // the ability to revise. Short agent turns (a question, or the ~455-char profile
-  // confirmation) are kept verbatim — intake reads them to detect confirmation.
+  // the ability to revise. Short agent turns (a question) are kept verbatim, and so is the
+  // profile confirmation whatever its length — intake reads it to detect confirmation, and a
+  // trip with several requests and assumptions takes it past the limit.
   const AGENT_ECHO_LIMIT = 700;
+  const CONFIRM_MARKER = 'Does this look right?';   // CONFIRM_MARKER in agent/agent.py
 
   function forTranscript(m) {
     if (m.role === 'user') return 'User: ' + m.text;
     const t = (m.text || '').trim();
-    return t.length <= AGENT_ECHO_LIMIT
+    return t.length <= AGENT_ECHO_LIMIT || t.includes(CONFIRM_MARKER)
       ? 'Agent: ' + t
       : 'Agent: [delivered an itinerary — the current plan is supplied separately]';
   }

@@ -180,6 +180,10 @@ def validate_profile(obj):
         "accessibility": bool(o.get("accessibility")),
         "priorities": [_as_str(p) for p in _as_list(o.get("priorities"))],
         "avoid": [_as_str(a) for a in _as_list(o.get("avoid"))],
+        # What the traveller wrote, as they wrote it. Set in code when planning starts, not by
+        # intake: every field above is a summary, and what a summary drops nobody later on can
+        # miss. Left out of compact_profile — the prompts that need it introduce it themselves.
+        "request": _as_str(o.get("request")).strip(),
         "assumptions": assumptions,
     }
 

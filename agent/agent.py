@@ -231,8 +231,8 @@ def _profile(conversation, has_plan=False):
         "other field captures — a rental car, someone joining midway, no early mornings, an "
         "occasion being celebrated, a fixed appointment), dietary (string[]), "
         'walking ("light"|"moderate"|"high"|"unlimited" walking tolerance), '
-        "accessibility (bool), priorities (string[]: specific places or experiences the user "
-        "named as must-see), avoid (string[]).\n"
+        "accessibility (bool), priorities (string[]: EVERY place or experience the traveller "
+        "asks for, one entry each, in their own words), avoid (string[]).\n"
         "RULES:\n"
         "- For any REQUIRED field the user has NOT stated or clearly implied "
         "(days, destination, group, budget), set it to null. NEVER invent required fields.\n"
@@ -252,6 +252,11 @@ def _profile(conversation, has_plan=False):
         "the user mentions interests.\n"
         '- If the user names interests anywhere ("love food and culture"), that IS style. '
         "Set style from them and never ask about pace.\n"
+        "- style is only the gist. Whatever they say they want to see, do, visit, eat or spend "
+        "time on ALSO goes in priorities, each as they put it: \"we'd love to see the northern "
+        "lights, soak in hot springs and eat well\" gives style=\"nature, food\" AND "
+        "priorities=[\"see the northern lights\", \"soak in hot springs\", \"eat well\"]. "
+        "Never reduce such a request to a style word alone, and do not repeat it in details.\n"
         "- Do not ask about optional fields; only capture them if the user mentions them. But DO "
         "capture every concrete detail the user gives. \"from 17/8 15:00 in Prague Bank Hotel to "
         "20/8 18:30 flight from Prague\" means start_time=\"17/8 15:00\", start_point=\"Prague Bank "
@@ -378,6 +383,28 @@ def _latest_user_message(conversation):
         if line.startswith("User:"):
             return line[len("User:"):].strip()
     return ""
+
+
+_DELIVERED = "Agent: [delivered an itinerary"
+_MAX_REQUEST_CHARS = 2000
+
+
+def _traveller_words(conversation):
+    """What the traveller wrote about the trip being planned, as they wrote it.
+
+    Their messages since the last itinerary (an earlier one may be another trip), every line
+    of each — a message's second paragraph carries no "User:" of its own, and that is where
+    the Christmas markets were. Bare agreements and "continue" say nothing about the trip.
+    """
+    text = (conversation or "").split(_DELIVERED)[-1]
+    said = []
+    for speaker, words in re.findall(r"^(User|Agent):[ \t]*(.*?)(?=^(?:User|Agent):|\Z)", text,
+                                     flags=re.MULTILINE | re.DOTALL):
+        words = words.strip()
+        if speaker == "User" and words and not _is_affirmative(words) \
+                and words.lower().strip(".!?, ") not in _RESUME | _RECHECK:
+            said.append(words)
+    return "\n".join(said)[:_MAX_REQUEST_CHARS]
 
 
 def _is_affirmative(text):
@@ -539,7 +566,7 @@ def _confirmation_message(prof):
     labels = (("destination", "Destination"), ("days", "Days"), ("group", "Travellers"),
               ("budget", "Budget"), ("style", "Interests"), ("when", "Dates"),
               ("walking", "Walking"), ("dietary", "Dietary"),
-              ("priorities", "Must-see"), ("avoid", "Avoid"))
+              ("priorities", "You asked for"), ("avoid", "Avoid"))
 
     def fmt(v):
         if isinstance(v, (list, tuple)):
@@ -721,6 +748,13 @@ def _computed_defects(plan, prof, hours_seen=None):
             + audit.check_opening_hours(plan, hours_seen, prof) + _duplicate_stops(plan, prof))
 
 
+def _missing_requests(plan, prof):
+    """What the traveller asked for that no day has (audit.check_requests). Kept apart from
+    _computed_defects: an edit may take such a stop out because they said so."""
+    return audit.check_requests(plan, prof.get("priorities"),
+                                places.town_words(prof.get("destination")))
+
+
 def _plan_hours(plan, hours_seen):
     """The looked-up opening hours of the stops in `plan`, keyed by each item's venue."""
     lookup = {k.strip().lower(): v for k, v in (hours_seen or {}).items() if v}
@@ -837,10 +871,17 @@ def _base_or_journey(item):
                for t in places.tokens(item.get("venue") or ""))
 
 
+def _asked_for(item, prof):
+    """The requests an item is there to meet, food and drink aside."""
+    towns = places.town_words(prof.get("destination"))
+    return frozenset(r for r in prof.get("priorities") or []
+                     if audit.serves_request(item, r, towns))
+
+
 def _repeats(plan, prof):
     """[(day, item, (venue, day number))]: each main stop an earlier day already has, with
     that earlier stop. One entry per day and place."""
-    first_day = []          # (venue, day) of each stop's first day
+    seen = []               # (venue, day, what they asked for that it is) of earlier days
     out = []
     for day in plan.get("days", []):
         town = _day_town(day, prof)
@@ -848,15 +889,15 @@ def _repeats(plan, prof):
         for item in day.get("items", []):
             if not _is_main_stop(item, prof, town) or _base_or_journey(item):
                 continue
-            venue = item["venue"]
-            earlier = next(((v, n) for v, n in first_day if _same_stop(venue, v, prof, town)),
-                           None)
+            venue, asked = item["venue"], _asked_for(item, prof)
+            # The Christmas market at the basilica is not a second visit to the basilica.
+            earlier = next(((v, n) for v, n, a in seen
+                            if a == asked and _same_stop(venue, v, prof, town)), None)
             if earlier is not None and not any(_same_stop(venue, v, prof, town)
-                                               for v in this_day):
+                                               for v, _, _ in this_day):
                 out.append((day, item, earlier))
-            this_day.append(venue)
-        first_day.extend((v, day.get("day")) for v in this_day
-                         if not any(_same_stop(v, w, prof) for w, _ in first_day))
+            this_day.append((venue, day.get("day"), asked))
+        seen.extend(this_day)
     return out
 
 
@@ -914,12 +955,15 @@ def _suggest_replacements(plan, prof, repeats, refused, steps):
         "`refused`.\n"
         "- venue: the exact searchable name of ONE real place in the slot's town — a sight, "
         "museum, market, church, park or similar; no restaurant, neighbourhood or street.\n"
+        "- When `not_scheduled_yet` lists something they asked for that could be done in the "
+        "slot, make the first options that, labelled plainly as that, with the square, park or "
+        "building it is held in as the venue.\n"
         "- It must be operating, normally open on that day at that time, close to that day's "
         "other stops, and suit what this traveller asked for.\n"
         "- cost_eur: plain number per person. note: 1-2 short sentences for the traveller on "
         "what to do there; never mention the place it replaces.\n"
     )
-    on = dates.day_dates(prof)
+    on, towns = dates.day_dates(prof), places.town_words(prof.get("destination"))
     slots = [{"slot": n, "day": day.get("day"),
               "date": dates.long(on[day["day"]]) if day.get("day") in on else "",
               "town": _day_town(day, prof), "time": item.get("time"),
@@ -928,7 +972,11 @@ def _suggest_replacements(plan, prof, repeats, refused, steps):
              for n, (day, item, _) in enumerate(repeats, 1)]
     itinerary = {f"day {d.get('day')}": [i["venue"] for i in d.get("items", [])
                                          if i.get("venue")] for d in plan.get("days", [])}
-    user = json.dumps({"traveller": schemas.compact_profile(prof), "slots": slots,
+    user = json.dumps({"traveller": schemas.compact_profile(prof),
+                       "their_request": prof.get("request") or "",
+                       "not_scheduled_yet": [r for r in prof.get("priorities") or []
+                                             if audit.check_requests(plan, [r], towns)],
+                       "slots": slots,
                        "itinerary": itinerary, "refused": refused}, ensure_ascii=False)
     turn = _chat_json([{"role": "system", "content": sys}, {"role": "user", "content": user}],
                       temperature=0.4, max_tokens=700 + 500 * len(slots))
@@ -976,6 +1024,21 @@ def _label_fits(name, venue, towns):
     return places.names_stop(venue, name, towns) or any(w in have for w in words)
 
 
+def _held_at(venue, prof):
+    """The place something they asked for is held in: "Vörösmarty Square" for "Vörösmarty
+    Square Christmas Market". The event is seasonal and not on the map; the square is. The
+    venue as given when it is not such an event, or names nothing else."""
+    towns = places.town_words(prof.get("destination"))
+    for request in prof.get("priorities") or []:
+        for words in audit._request_parts(request, towns):
+            rest = [w for w in venue.split()
+                    if not any(audit._stem(t) in words for t in places.tokens(w))]
+            named = {audit._stem(t) for t in places.tokens(venue)}
+            if len(words) > 1 and words <= named and places.tokens(" ".join(rest)):
+                return " ".join(rest).strip(" ,-–—")
+    return venue
+
+
 def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
     """The first suggested place that holds up, as (new item, its map lookup), or None.
 
@@ -995,7 +1058,7 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
         if not one:
             continue
         new = one["days"][0]["items"][0]
-        venue = new["venue"]
+        new["venue"] = venue = _held_at(new["venue"], prof)
         where = _already_in_plan(venue, plan, prof, town, skip=item) if venue else ""
         if not _is_main_stop(new, prof, town) or _base_or_journey(new):
             refused[venue or new["name"]] = "not one place to visit"
@@ -1124,6 +1187,7 @@ def _current_notes(notes, plan):
 # Issues code can settle by looking at the plan: a repeat, an early hotel check-in.
 _REPEAT_ISSUE = re.compile(r" repeats .+ from day \d+ — keep it on one day")
 _CHECKIN_ISSUE = re.compile(r"\bearly\s+check[\s-]?in\b", re.IGNORECASE)
+_REQUEST_ISSUE = re.compile(r'^You asked for ".+", but nothing in the itinerary is scheduled')
 
 
 def _still_true(issues, plan, prof):
@@ -1133,8 +1197,10 @@ def _still_true(issues, plan, prof):
     time before check-in" stayed flagged through two repairs.
     """
     repeats, early = _duplicate_stops(plan, prof), audit.check_checkin(plan, prof)
+    requests = _missing_requests(plan, prof)
     return [i for i in issues
             if (i in repeats if _REPEAT_ISSUE.search(i or "") else True)
+            and (i in requests if _REQUEST_ISSUE.search(i or "") else True)
             and (bool(early) if _CHECKIN_ISSUE.search(i or "") else True)]
 
 
@@ -1941,6 +2007,15 @@ def _trip_context(prof):
     departure = _departure_line(prof)
     if departure:
         out.append(departure)
+    if prof.get("request"):
+        out.append("The traveller's request, in their own words (the profile above only "
+                   f"summarises it):\n\"\"\"\n{prof['request']}\n\"\"\"")
+    if prof.get("priorities"):
+        out.append("They asked for each of these: " + "; ".join(prof["priorities"])
+                   + ". Give each at least one item of its own on a day that suits it, labelled "
+                   "so it is plainly that (a food market is not a Christmas market). Where it "
+                   "asks for several or for places (\"markets\", \"cafés\"), spread a few "
+                   "different ones over the trip.")
     return "".join(f"\n\n{x}" for x in out)
 
 
@@ -2075,6 +2150,10 @@ def _plan(prof, steps, feedback=None, run_id=None, deadline=None, draft=None,
                      "change in the item's day, time and duration_min: those are re-checked "
                      "against the hours, the note is not. Notes describe the trip, never your "
                      "changes (no \"moved from Monday\").")
+        if any(_REQUEST_ISSUE.match(i) for i in feedback.get("issues") or []):
+            user += (" For something they asked for that nothing is scheduled for, put it in "
+                     "place of the least important stop or free time on a day that suits it, "
+                     "as an item labelled plainly as that.")
         user += "\n\nDefects to fix:\n" + json.dumps(feedback, ensure_ascii=False)
         if draft:
             user += "\n\nCurrent plan:\n" + json.dumps(draft, ensure_ascii=False)
@@ -2529,6 +2608,11 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None, closures
         # With dates, a weekly closing day is no longer advisory: it is a fact about the plan.
         user += (f"\n\n{line}. These are the trip's actual dates: a stop scheduled on a day or "
                  "at an hour it is closed is a must_fix, not a be_aware.")
+    if prof.get("request"):
+        # The profile is a summary, and the review could not miss what that had dropped.
+        user += ("\n\nThe traveller's request, in their own words (the profile only "
+                 f"summarises it):\n\"\"\"\n{prof['request']}\n\"\"\"\nA must_fix if the "
+                 "itinerary leaves out or contradicts something it plainly asks for.")
     departure = _departure_line(prof)
     if departure:
         # The rule the schedule is held to, so the review does not apply one of its own.
@@ -3282,7 +3366,11 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
             fixed = _replace_repeats(fixed, prof, steps, lookups, hours, notes=extra,
                                      run_id=run_id, deadline=deadline)
         fixed = _fit_departure(fixed, prof, extra)
-        computed = _computed_defects(fixed, prof, hours)
+        # A request nothing is scheduled for, when that was outstanding or this repair's doing.
+        # One the traveller edited out themselves is neither.
+        before = _missing_requests(given, prof)
+        computed = _computed_defects(fixed, prof, hours) + [
+            m for m in _missing_requests(fixed, prof) if m in outstanding or m not in before]
         if _expired(deadline) or not rewrite:
             remaining, notes = computed, []
         else:
@@ -3499,6 +3587,8 @@ def _run_turn(user_prompt, steps, state=None):
                 "state": {"profile": prof, "plan": prior_plan}, "branch": "confirm"}
 
     # ---- Branch C: user confirmed -> only now spend tokens on the heavy loops. ----
+    # Saved with the trip, so a "continue" still has them however the transcript is cut.
+    prof["request"] = _traveller_words(conversation)
     _trace(steps, "Conversational Intake", {"conversation": conversation},
            {"stage": "plan", "profile": prof})
     obs.log("intake_confirmed", run_id=run_id, destination=prof["destination"], days=prof["days"])
@@ -3562,7 +3652,7 @@ def _run_turn(user_prompt, steps, state=None):
                                  avoid=[g["venue"] for g in removed], notes=notes,
                                  run_id=run_id, deadline=deadline)
         draft = _fit_departure(draft, prof, notes)
-        found = _computed_defects(draft, prof, hours_seen)
+        found = _computed_defects(draft, prof, hours_seen) + _missing_requests(draft, prof)
         # Costs go down the weaker channel. Live prices were handed to the planner but
         # nothing proves it used them, and an item at EUR0 is the shape of having ignored
         # them — it is also the shape of a genuinely free one, which is why this is put to
@@ -3680,7 +3770,8 @@ def _run_turn(user_prompt, steps, state=None):
     # and duration is checked again here. The last review has usually done this already,
     # but when time ran out straight after a fix nothing had, and whatever the fix left wrong
     # shipped without a warning.
-    missed =[d for d in _computed_defects(draft, prof, hours_seen) if d not in unresolved]
+    missed = [d for d in _computed_defects(draft, prof, hours_seen)
+              + _missing_requests(draft, prof) if d not in unresolved]
     if missed:
         obs.log("defects_after_fix", run_id=run_id, defects=missed)
         _unfixed(missed)

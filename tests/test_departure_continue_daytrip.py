@@ -19,7 +19,9 @@ from agent.schemas import validate_draft_plan
 AIRPORT = "Budapest Airport"
 WEEK = {"destination": "Budapest", "days": 7, "group": "couple", "budget": "mid-range",
         "when": "December 17-23, 2027"}          # day 4 is Monday 20 December
-FLIGHT = dict(WEEK, end_point=AIRPORT, end_time="December 23 2:00 p.m.")
+# The two-hour rule, as for a domestic flight: these tests are about laying the day out
+# backward. The international rule (3 h, at least 2 h 30 min) has tests of its own.
+FLIGHT = dict(WEEK, end_point=AIRPORT, end_time="December 23 2:00 p.m.", end_flight="domestic")
 NO_MATCH = {"ok": True, "status": "no_match", "near": "Szentendre", "place": None}
 SZENTENDRE = {"town": "Szentendre", "instead_of_day": 4,
               "stops": ["Szentendre Main Square", "Hungarian Open Air Museum"],
@@ -127,8 +129,8 @@ def test_the_planning_run_reaches_the_airport_two_hours_before_the_flight(patche
     last = out["state"]["plan"]["days"][-1]
     assert last["items"][-1]["time"] == "10:30"                 # 10:30 + 90 min = 12:00
     assert "too tight" not in out["response"]
-    assert ("Day 7 is timed back from the 14:00 departure, so you reach Budapest Airport by "
-            "12:00.") in out["response"]
+    assert ("Day 7: leave for Budapest Airport at 10:30 (about 90 min) to arrive by 12:00, "
+            "2 h before the 14:00 domestic flight.") in out["response"]
 
 
 def test_when_the_day_cannot_fit_the_warning_stays(patched_agent):

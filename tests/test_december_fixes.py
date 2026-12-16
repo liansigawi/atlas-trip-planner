@@ -50,7 +50,8 @@ def test_intake_counts_days_from_the_dates_and_says_so(patched_agent):
         out = mod._profile("User: We land December 17 ...")
     assert out["profile"]["days"] == 7 and out["missing"] == []
     note = "Fri 17 Dec to Thu 23 Dec is 7 days, counting the arrival and departure days."
-    assert out["profile"]["assumptions"] == [note]
+    # The prompt does not say whether the flight home is international: that is assumed too.
+    assert out["profile"]["assumptions"][0] == note and len(out["profile"]["assumptions"]) == 2
     assert note in mod._confirmation_message(mod.schemas.validate_profile(out["profile"]))
     # Dates but no number of days: nothing to ask.
     intake["profile"]["days"] = None

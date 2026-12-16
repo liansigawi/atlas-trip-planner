@@ -60,9 +60,11 @@ def test_the_departure_check_reads_a_pm_flight_correctly():
         profile = dict(WEEK, start_time="December 17 8:00 a.m.", end_time=written,
                        end_point="Budapest Airport")
         found[written] = [d for d in audit.check_schedule(plan, profile)
-                          if "departure" in d or "begin" in d]
+                          if "flight" in d or "departure" in d or "begin" in d]
+    # A flight home of unstated type is planned as international (3 h, at least 2 h 30 min).
     assert found["December 23 2:00 p.m."] == found["December 23, 2027 14:00"] == [
-        "Only 60 min between the last activity and the 14:00 departure — too tight."]
+        ("Only 60 min between reaching Budapest Airport and the 14:00 international flight — "
+         "allow at least 2 h 30 min (aim for 3 h).")]
 
     last["items"][1]["time"] = "13:30"                      # reaches the airport at 14:30
     profile = dict(WEEK, end_time="December 23 2:00 p.m.", end_point="Budapest Airport")

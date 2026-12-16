@@ -338,6 +338,49 @@ def same_place(a, b, towns=()):
     return name_matches(a, b, towns) and name_matches(b, a, towns)
 
 
+# Words a name may carry or not without naming another place: "Széchenyi Baths" is the
+# "Széchenyi Thermal Bath".
+_OPTIONAL_WORDS = {"thermal", "spa"}
+
+
+def _gallery_or_museum(name):
+    """"gallery" or "museum" when the name says it is one of them and not the other."""
+    words = set(tokens(name))
+    said = [k for k, forms in (("gallery", {"gallery", "galeria"}),
+                               ("museum", {"museum", "muzeum"})) if words & forms]
+    return said[0] if len(said) == 1 else ""
+
+
+def same_stop(a, b, towns=()):
+    """Whether two stops of an itinerary are one place, so that having both is a repeat.
+
+    same_place asks whether a map result is what was searched for, and wants the same kind
+    of place named on both sides. Two stops are also one when only one of them names its
+    kind ("House of Terror" / "House of Terror Museum", live) and the rest, at least two
+    words, is the same. A gallery and a museum of the same name are two places: the
+    Hungarian National Gallery was reported as repeating the National Museum.
+    """
+    if {_gallery_or_museum(a), _gallery_or_museum(b)} == {"gallery", "museum"}:
+        return False
+    if same_place(a, b, towns):
+        return True
+    (words_a, kinds_a), (words_b, kinds_b) = describe(a, towns), describe(b, towns)
+    words_a, words_b = set(words_a) - _OPTIONAL_WORDS, set(words_b) - _OPTIONAL_WORDS
+    if not words_a or words_a != words_b:
+        return False
+    if kinds_a and kinds_b:
+        return bool(_required(kinds_a) & _required(kinds_b))
+    return len(words_a) >= 2
+
+
+def names_stop(name, text, towns=()):
+    """Whether free text (an item's label or note) names the stop `name` in full: "Visit
+    Matthias Church and Fisherman's Bastion" names Fisherman's Bastion."""
+    need = [w for w in tokens(name) if w not in _STOPWORDS and w not in towns]
+    have = tokens(text)
+    return bool(need) and all(any(_same_word(w, t) for t in have) for w in need)
+
+
 def strip_town(query, names):
     """The query without a trailing town or country, and without trailing search noise.
 

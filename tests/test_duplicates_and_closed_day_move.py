@@ -84,9 +84,12 @@ def test_a_repeat_is_a_computed_defect_and_goes_to_the_repair(patched_agent):
     assert defect.startswith("Day 2: 'Visit Stop 1 Gallery' repeats Stop 1 Gallery from day 1")
     assert mod._is_computed_defect(defect)
     fixed = _week()
-    out, prompts, _ = _run(mod, WEEK, planner=lambda n, p: _done(plan if n == 1 else fixed),
-                           critic=lambda n, p: PASS)
-    assert defect in prompts["planner"][1]                      # the repair was told
+    # Its slot is offered other places first; here the planner has none, so the repair is told.
+    out, prompts, _ = _run(
+        mod, WEEK, critic=lambda n, p: PASS,
+        planner=lambda n, p: ({"slots": []} if '"slots"' in p
+                              else _done(fixed if "Defects to fix" in p else plan)))
+    assert any("Defects to fix" in p and defect in p for p in prompts["planner"])
     assert "repeats" not in out["response"]                     # and fixed it
     # A repair that leaves it keeps the warning.
     out, _, _ = _run(mod, WEEK, planner=lambda n, p: _done(plan), critic=lambda n, p: PASS)

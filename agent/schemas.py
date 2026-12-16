@@ -111,6 +111,14 @@ def _as_walking(x, default="moderate"):
 
 
 # --- Profile ------------------------------------------------------------------------
+def _as_flight(value):
+    """"international", "domestic", or "" when the type of the flight home was not given.
+    "An international flight" counts; a value naming both, or neither, does not."""
+    v = _as_str(value).lower()
+    found = [k for k in ("international", "domestic") if k in v]
+    return found[0] if len(found) == 1 else ""
+
+
 def validate_profile(obj):
     """Coerce the Preference Profiler output into a typed, bounded profile dict.
 
@@ -156,6 +164,10 @@ def validate_profile(obj):
         "end_point": _as_str(o.get("end_point")).strip(),       # airport, station, hotel
         "start_time": _as_str(o.get("start_time")).strip(),     # e.g. "17/8 15:00"
         "end_time": _as_str(o.get("end_time")).strip(),         # e.g. "20/8 18:30"
+        # A flight home's type, when the traveller said or it is plain: an international one
+        # is reached 3 hours before departure, a domestic one 2. Unsaid, it is assumed
+        # international and the confirmation card says so (audit.departure_rule).
+        "end_flight": _as_flight(o.get("end_flight")),
         "lodging": _as_str(o.get("lodging")).strip(),           # named hotel, if given
         # Anything else concrete the traveller said that no typed field covers: "we have a
         # rental car", "my sister joins on day 3", "no early mornings", "celebrating an
@@ -185,7 +197,7 @@ def compact_profile(profile):
         out["budget_amount_eur"] = o["budget_amount_eur"]
         out["budget_basis"] = o.get("budget_basis", "per person")
     for k in ("when", "start_point", "end_point",
-              "start_time", "end_time", "lodging"):
+              "start_time", "end_time", "end_flight", "lodging"):
         if o.get(k):
             out[k] = o[k]
     for k in ("dietary", "priorities", "avoid", "details"):

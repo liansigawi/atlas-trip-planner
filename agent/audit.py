@@ -232,19 +232,64 @@ def _check_trip_anchors(plan, profile):
     if end_clock is not None and last:
         ends = [(_minutes(i.get("time")) or 0) + int(i.get("duration_min") or 0)
                 for i in last.get("items", []) if _minutes(i.get("time")) is not None]
+        target, minimum, kind, _ = departure_rule(profile)
         if ends and max(ends) > end_clock:
             out.append(f"The last day runs to {_hhmm(max(ends))}, past the "
                        f"{_hhmm(end_clock)} departure.")
-        elif ends and profile.get("end_point") \
-                and end_clock - max(ends) < DEPARTURE_BUFFER_MIN:
-            out.append(f"Only {end_clock - max(ends)} min between the last activity and the "
-                       f"{_hhmm(end_clock)} departure — too tight.")
+        elif ends and minimum and end_clock - max(ends) < minimum:
+            gap = end_clock - max(ends)
+            if kind == "international":
+                out.append(f"Only {gap} min between reaching {profile['end_point']} and the "
+                           f"{_hhmm(end_clock)} international flight — allow at least "
+                           f"{span_text(minimum)} (aim for {span_text(target)}).")
+            else:
+                out.append(f"Only {gap} min between the last activity and the "
+                           f"{_hhmm(end_clock)} departure — too tight.")
     return out
 
 
-# Time between reaching the end point (an airport, a station) and departing. The planner is
-# asked for 2-3h, and less than this is reported as too tight.
+# Time between reaching the end point (an airport, a station) and departing. An international
+# flight: arrive 3 hours before departure, and never less than 2 h 30 min — check-in, bag
+# drop, security and passport control. A domestic flight or a train keeps two hours.
 DEPARTURE_BUFFER_MIN = 120
+INTERNATIONAL_TARGET_MIN = 180
+INTERNATIONAL_MINIMUM_MIN = 150
+_AIRPORT = re.compile(r"\b(air ?port|aéroport|aeroporto|aeropuerto|flughafen|repülőtér|"
+                      r"lotnisko|letiště)\b", re.IGNORECASE)
+
+
+def is_airport(place):
+    return bool(_AIRPORT.search(place or ""))
+
+
+def departure_rule(profile):
+    """(target, minimum, kind, assumed) for reaching the end point before departing: the
+    minutes to aim for, the fewest acceptable, "international"/"domestic" for a flight ("" for
+    anything else), and whether the flight's type is assumed.
+
+    A flight the traveller did not say was domestic or international is taken to be
+    international — the longer buffer is the safe side of the guess, and the confirmation
+    card says so (agent._departure_assumption). No end point: no buffer, only "not past the
+    departure".
+    """
+    profile = profile or {}
+    end_point = profile.get("end_point") or ""
+    if not end_point:
+        return 0, 0, "", False
+    if not is_airport(end_point):
+        return DEPARTURE_BUFFER_MIN, DEPARTURE_BUFFER_MIN, "", False
+    kind = (profile.get("end_flight") or "").strip().lower()
+    if kind == "domestic":
+        return DEPARTURE_BUFFER_MIN, DEPARTURE_BUFFER_MIN, "domestic", False
+    return (INTERNATIONAL_TARGET_MIN, INTERNATIONAL_MINIMUM_MIN, "international",
+            kind != "international")
+
+
+def span_text(minutes):
+    """180 -> "3 h", 150 -> "2 h 30 min"."""
+    hours, rest = divmod(int(minutes), 60)
+    return " ".join(p for p in (f"{hours} h" if hours else "", f"{rest} min" if rest else "")
+                    if p) or "0 min"
 # Earliest the last day may be made to start when it is laid out back from the departure.
 _EARLIEST_LAST_DAY = 8 * 60
 
@@ -264,6 +309,30 @@ def _lay_back(spans, latest, floor):
     return out[::-1]
 
 
+def _leave_later(plan, last, timed, arrive_by, profile):
+    """The plan with the day's closing transfer moved later, to arrive by `arrive_by`, and
+    the new arrival; (plan, None) when the day does not end with a transfer to the end
+    point, or it cannot move later without leaving a gap the schedule check reports."""
+    index, start, dur, item = timed[-1]
+    end_point = (profile or {}).get("end_point") or ""
+    venue = item.get("venue") or ""
+    to_end = (is_transfer(item.get("name"))
+              or (is_airport(end_point) and is_airport(venue))
+              or venue.strip().lower() == end_point.strip().lower())
+    if not to_end:
+        return plan, None
+    leave = arrive_by - dur
+    if len(timed) > 1:
+        _, before, before_dur, _ = timed[-2]
+        leave = min(leave, before + before_dur + _MAX_GAP_MIN)
+    if leave <= start:
+        return plan, None
+    items = list(last.get("items", []))
+    items[index] = {**item, "time": _hhmm(leave)}
+    return ({**plan, "days": [{**d, "items": items} if d is last else d
+                              for d in plan.get("days") or []]}, leave + dur)
+
+
 def fit_departure(plan, profile):
     """Lay the last day out backward from the departure, so it reaches the end point with
     the buffer to spare. Returns (plan, arrival) — arrival in minutes after midnight when the
@@ -271,12 +340,20 @@ def fit_departure(plan, profile):
 
     Observed: told to leave 2-3h, the planner had the airport taxi arrive at 13:00 for a
     14:00 flight; sent back to fix it, it made that 13:00 → 12:00 → 13:00 again across runs.
-    Arithmetic, so done here: the last item ends at departure minus the buffer, and each
-    earlier one ends by the time the next starts — moved earlier, keeping its length, only as
-    far as that needs. If that would start the day earlier than it starts now, stops other
-    than journeys are shortened to two-thirds (30 min at least) first; if it still cannot
-    fit, the day may start at 08:00. A day that does not fit even so is left as it was, and
-    the check above still reports it.
+    Arithmetic, so done here. The last item — the transfer — ends at the arrival time, which
+    is departure minus the target buffer (departure_rule), so it starts at that arrival time
+    minus its travel time (its duration: measured where the route pass could, else the
+    planner's estimate). Each earlier item ends by the time the next starts — moved earlier,
+    keeping its length, only as far as that needs. If that would start the day earlier than
+    it starts now, stops other than journeys are shortened to two-thirds (30 min at least)
+    first; if it still cannot fit, the day may start at 08:00. If the target cannot be met
+    the minimum buffer is tried the same way. A day that meets neither is left as it was,
+    and the check above still reports it.
+
+    Too early is fixed too, when the day ends with the transfer: live, a first draft had the
+    taxi for a 14:00 flight leave at 07:30, six hours early. It then leaves at the target
+    arrival minus its travel time — but no later than 90 minutes after the item before it,
+    the longest gap the schedule check allows.
     """
     profile = profile or {}
     end_clock = _clock_in(profile.get("end_time"))
@@ -284,10 +361,13 @@ def fit_departure(plan, profile):
     last = _last_day(days)
     if end_clock is None or last is None:
         return plan, None
-    latest = end_clock - (DEPARTURE_BUFFER_MIN if profile.get("end_point") else 0)
+    target, minimum, _, _ = departure_rule(profile)
     timed = [(i, _minutes(it.get("time")), _duration_of(it), it)
              for i, it in enumerate(last.get("items", [])) if _minutes(it.get("time")) is not None]
-    if not timed or max(s + d for _, s, d, _ in timed) <= latest:
+    arrival = max(s + d for _, s, d, _ in timed) if timed else None
+    if arrival is not None and target and arrival < end_clock - target:
+        return _leave_later(plan, last, timed, end_clock - target, profile)
+    if arrival is None or arrival <= end_clock - target:
         return plan, None
     starts = [s for _, s, _, _ in timed]
     # An item at or after the departure ("Flight home, 14:00") is not part of the day, and a
@@ -304,11 +384,17 @@ def fit_departure(plan, profile):
     short = [(s, d if keeps_length(n, it) else min(d, max(30, round(d * 2 / 3))))
              for n, (_, s, d, it) in enumerate(timed)]
     first, early = starts[0], min(starts[0], _EARLIEST_LAST_DAY)
-    for floor, spans in ((first, full), (first, short), (early, full), (early, short)):
-        laid = _lay_back(spans, latest, floor)
+    laid = None
+    for buffer in dict.fromkeys((target, minimum)):
+        latest = end_clock - buffer
+        if arrival <= latest:             # already within this buffer: nothing to gain
+            break
+        laid = next((lay for lay in (_lay_back(spans, latest, floor) for floor, spans in
+                                     ((first, full), (first, short), (early, full),
+                                      (early, short))) if lay), None)
         if laid:
             break
-    else:
+    if not laid:
         return plan, None
     items = list(last.get("items", []))
     for (i, _, _, it), (start, dur) in zip(timed, laid):
@@ -347,8 +433,49 @@ def _parse_osm_hours(spec):
 
 # Hotels check guests in mid-afternoon. Earlier than this, a "check-in" is an assumption.
 _CHECKIN_FROM_MIN = 14 * 60
-_CHECKIN_WORDS = re.compile(r"\bcheck[\s-]?in\b", re.IGNORECASE)
+_CHECKIN = r"check(?:ing)?[\s-]?in(?:to)?\b"
+_CHECKIN_WORDS = re.compile(r"\b" + _CHECKIN, re.IGNORECASE)
 _EARLY_ARRANGED = re.compile(r"early\s+check[\s-]?in", re.IGNORECASE)
+# The word used to say when something else happens, or that there is no check-in yet: "free
+# time before check-in", "until the hotel's 15:00 check-in", "luggage drop, no check-in".
+_BEFORE_CHECKIN = re.compile(
+    r"\b(?:before|until|till?|pre|prior\s+to|ahead\s+of|pending|awaiting|wait(?:ing)?\s+for|"
+    r"after|following|no|not|without)[\s-]+"
+    r"(?:(?:the|your|our|their|a|hotel(?:['’]s)?|accommodation|apartment|room|official|"
+    r"standard|regular|normal|actual|formal|later|(?:mid-?\s?)?afternoon|"
+    r"\d{1,2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?)[\s-]+)*$", re.IGNORECASE)
+# ... or with the later time it happens at: "luggage drop (check-in from 15:00)".
+_CHECKIN_LATER = re.compile(
+    r"^\W*(?:(?:is|opens|starts|begins|available|only)\s+)*"
+    r"(?:(?P<later>later)\b|(?:from|after|at)\s+(?P<time>\d\S*(?:\s*[ap]\.?m\.?)?))",
+    re.IGNORECASE)
+# Checking in for the flight, not at the hotel.
+_FLIGHT_BEFORE = re.compile(r"\b(?:airport|flight|airline|online|bag|baggage)[\s-]+$",
+                            re.IGNORECASE)
+_FLIGHT_AFTER = re.compile(r"^\s+(?:for|at)\s+(?:(?:the|your|our)\s+)?(?:\w+\s+){0,2}?"
+                           r"(?:flight|airport)\b", re.IGNORECASE)
+
+
+def is_hotel_checkin(name):
+    """Whether an item IS the hotel check-in, rather than something timed around it.
+
+    Observed: "Free time before check-in" at 13:30, with the check-in itself at 15:15, was
+    reported as an early check-in. Told to "make this a luggage drop", the repair renamed it
+    "Luggage drop and free time before check-in" — which was reported again.
+    """
+    from . import dates
+    name = name or ""
+    for m in _CHECKIN_WORDS.finditer(name):
+        before, after = name[:m.start()], name[m.end():]
+        if _BEFORE_CHECKIN.search(before) or _FLIGHT_BEFORE.search(before) \
+                or _FLIGHT_AFTER.match(after):
+            continue
+        later = _CHECKIN_LATER.match(after)
+        if later and (later.group("later")
+                      or (dates.clock(later.group("time")) or 0) >= _CHECKIN_FROM_MIN):
+            continue
+        return True
+    return False
 
 
 def check_checkin(plan, profile=None):
@@ -356,7 +483,9 @@ def check_checkin(plan, profile=None):
 
     Observed: a flight landing at 08:00 became "Check-in and rest at accommodation, 10:00".
     Not a defect — the traveller may have arranged it — so this goes down the weaker
-    channel, as a question, and not at all when they said early check-in is arranged.
+    channel, as a question, and not at all when they said early check-in is arranged. Only
+    the check-in itself is judged: a luggage drop or free time before it is what a morning
+    arrival should have.
     """
     details = " ".join((profile or {}).get("details") or [])
     if _EARLY_ARRANGED.search(details):
@@ -366,7 +495,7 @@ def check_checkin(plan, profile=None):
         for it in day.get("items", []):
             start = _minutes(it.get("time"))
             if start is not None and start < _CHECKIN_FROM_MIN \
-                    and _CHECKIN_WORDS.search(it.get("name") or ""):
+                    and is_hotel_checkin(it.get("name")):
                 out.append(f"Day {day.get('day')}: '{it.get('name')}' at {_hhmm(start)} assumes "
                            "an early check-in. Hotels usually check guests in from 14:00-15:00; "
                            "unless the traveller arranged it, make this a luggage drop.")

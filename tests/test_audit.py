@@ -136,7 +136,7 @@ def test_a_tight_but_legal_departure_is_flagged_not_failed():
     plan = {"days": [{"day": 1, "items": [
         {"time": "16:00", "name": "Museum", "duration_min": 60}]}]}
     found = audit.check_schedule(plan, {"end_time": "20/8 18:30", "end_point": "Airport"})
-    assert any("too tight" in f for f in found)
+    assert any(f.startswith("Only 90 min between") for f in found)
 
 
 # --- Opening hours ----------------------------------------------------------------------

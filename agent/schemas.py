@@ -471,6 +471,11 @@ def validate_draft_plan(obj):
             hours[venue] = spec
     if hours:
         out["opening_hours"] = hours
+    # What the reviewer says each stop is called locally. Two stops with one name are one
+    # place (places.same_title); kept so an edit or a "continue" still knows it.
+    names = _local_names(o.get("local_names"))
+    if names:
+        out["local_names"] = names
     # Requested days the itinerary has no plan for. Kept so a stored plan still says it is
     # partial when it is shown again.
     missing = sorted({n for n in (_as_int(x, 0) for x in _as_list(o.get("missing_days")))
@@ -528,6 +533,16 @@ def _tidy_advisory(text):
     return t[:1].upper() + t[1:] if t else t
 
 
+def _local_names(value):
+    """{stop: the title of its article in the local language}, cleaned."""
+    out = {}
+    for venue, title in as_obj(value).items():
+        venue, title = clean_venue(venue), clean_text(title)
+        if venue and title:
+            out[venue] = title
+    return out
+
+
 def validate_verdict(obj):
     """Coerce the Reflection Layer output. An unknown or garbled verdict is treated as
     FAIL, so an unreadable critic can never green-light a bad plan.
@@ -566,4 +581,5 @@ def validate_verdict(obj):
         "issues": must_fix + be_aware,
         "fixes": [_as_str(x) for x in _as_list(o.get("fixes"))],
         "closed": closed,
+        "local_names": _local_names(o.get("local_names")),
     }

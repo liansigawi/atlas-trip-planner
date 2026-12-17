@@ -871,6 +871,158 @@ def _base_or_journey(item):
                for t in places.tokens(item.get("venue") or ""))
 
 
+def _title_of(venue, names):
+    return next((t for n, t in (names or {}).items() if _plain(n) == _plain(venue)), "")
+
+
+def _one_place(a, b, plan, prof, town=""):
+    """Whether two stops of the plan are the same place: by their names, or because they were
+    found to have one local title (_learn_names, _confirm_same_places)."""
+    names = plan.get("local_names")
+    return _same_stop(a, b, prof, town) or places.same_title(
+        _title_of(a, names), _title_of(b, names), places.town_words(prof.get("destination"), town))
+
+
+# Two stops of one kind this close on the map may be one place; further apart they are two.
+# Closeness proves nothing by itself: the basilica under two names is 101 m apart there, and
+# Matthias Church and Fisherman's Bastion 49 m.
+_MAYBE_ONE_PLACE_KM = 0.15
+
+
+def _km(a, b):
+    return audit.km_between(*map(float, a), *map(float, b)) if a and b else None
+
+
+def _learn_names(plan, names, prof, coords_seen=None):
+    """The plan with local titles for its stops added. A title another stop already has is
+    left out when the two cannot be one place, by their names or by the map."""
+    known, coords = dict(plan.get("local_names") or {}), coords_seen or {}
+    towns = places.town_words(prof.get("destination"))
+    for venue, title in (names or {}).items():
+        if all(other == venue or not places.same_title(t, title, towns)
+               or _same_stop(venue, other, prof)
+               or (places.may_be_one(venue, other, towns)
+                   and (_km(coords.get(venue), coords.get(other)) or 0) <= _MAYBE_ONE_PLACE_KM)
+               for other, t in known.items()):
+            known[venue] = title
+    return {**plan, "local_names": known} if known else plan
+
+
+# The search's own summary of what it found, for the one question below. Asked "is X also
+# called Y?" instead, it found reasons to say yes: the Hold Street Market "is also called
+# Great Market Hall".
+_TWO_PLACES = re.compile(
+    r"\b(?:(?:two|are) (?:\w+ )?(?:different|distinct|separate)|not the same|(?:different|distinct|"
+    r"separate) (?:places|squares|locations|buildings|museums|markets|churches))\b", re.IGNORECASE)
+_SAME_PLACE = re.compile(
+    r"\b(?:the same (?:place|square|building|market|location|landmark|monument|thing)|"
+    r"(?:is|are|both) (?:\w+ )?the same|interchangeabl\w+)\b", re.IGNORECASE)
+_MAX_PAIRS_ASKED = 4
+
+
+def _first_sentence(answer):
+    """Past "St." in a name: a first sentence has at least 40 characters. It may end inside
+    quotes: 'is "Erzsébet tér." It lies next to ...'."""
+    found = (re.match(r".{40,}?[.!?][\"”'’)]*(?=\s|$)", answer) or re.match(r".*", answer))
+    return found.group(0)
+
+
+# "The official local name of Basilica Square in Budapest is Szent István tér."
+_NAMED = re.compile(r"\bis\s+(?:called\s+|known as\s+)?(?:the\s+)?[\"“„'‘]?(?P<name>[^\"”'’.,;(]+?)"
+                    r"(?=\s+(?:in|or|as|which|and)\b|[\"”'’.,;(]|$)", re.IGNORECASE)
+
+
+def _share_a_name(a, b, said, names, towns):
+    """Whether what the web says one stop is officially called is what the other is called.
+    `said` is the sentence found for each; `names` the local titles the reviewer gave."""
+    def official(venue):
+        m = _NAMED.search(said.get(venue) or "")
+        return [n for n in (m and m.group("name"), _title_of(venue, names)) if n]
+
+    return any(said.get(one) and places.names_stop(name, said[one], towns)
+               and not places.names_stop(name, one, towns)      # only its English name again
+               for one, other in ((a, b), (b, a)) for name in official(other))
+
+
+def _confirm_same_places(plan, prof, coords_seen, asked, lookups=(), run_id=None):
+    """{stop: local title} for stops found to be another one under a second name.
+
+    Observed: "Basilica Square" on day 2 and "Szent István Square" on day 6 are one square.
+    The reviewer cannot be taken at its word here — it knew the pair in 3 of 12 tries and
+    made others up — so it only supplies local names. Code picks the pairs worth asking
+    about: of one kind, on different days, not known to be apart on the map. The web decides.
+    It is asked whether they are one place, and where it does not say so, what each is
+    officially called: for the square the first answer went on about another in Esztergom,
+    while "the official local name of Basilica Square is Szent István tér" came every time.
+    Neither question took two places for one in 45 tries.
+    """
+    names, coords = dict(plan.get("local_names") or {}), dict(coords_seen or {})
+    towns = places.town_words(prof.get("destination"))
+    stops = {}                       # venue -> (its first day, town, what it was asked for)
+    for day in plan.get("days", []):
+        for i in day.get("items", []):
+            town = _day_town(day, prof)
+            if _is_main_stop(i, prof, town) and not _base_or_journey(i):
+                stops.setdefault(i["venue"], (day.get("day"), town, _asked_for(i, prof)))
+    pairs = [(a, b) for n, a in enumerate(stops) for b in list(stops)[n + 1:]
+             if (a, b) not in asked and stops[a][0] != stops[b][0] and stops[a][1:] == stops[b][1:]
+             and places.head_kind(a) and places.head_kind(a) == places.head_kind(b)
+             and places.may_be_one(a, b, towns) and not _one_place(a, b, plan, prof)]
+    if not pairs:
+        return {}
+
+    failed = {_plain(lk["query"]) for lk in lookups if lk["status"] != "match"}
+
+    def locate(venue):
+        for name in dict.fromkeys((venue if _plain(venue) not in failed else "",
+                                   _title_of(venue, names))):
+            place = _matched_place(run_tool("maps_tool", {"query": name, "near": stops[venue][1]})
+                                   if name else None)
+            if place and place.get("lat") is not None:
+                return place["lat"], place["lon"]
+        return None
+
+    lost = [v for v in dict.fromkeys(v for p in pairs for v in p) if v not in coords]
+    for venue, where in zip(lost, _in_parallel([lambda v=v: locate(v) for v in lost],
+                                               PLACE_CHECK_SECONDS)):
+        if where:
+            coords[venue] = where
+    apart = {p: _km(coords.get(p[0]), coords.get(p[1])) for p in pairs}
+    pairs = sorted((p for p in pairs if apart[p] is None or apart[p] <= _MAYBE_ONE_PLACE_KM),
+                   key=lambda p: (apart[p] is None, apart[p] or 0))[:_MAX_PAIRS_ASKED]
+    asked.update(pairs)
+
+    def search(questions):
+        """The search's answer to each question, '' where there is none."""
+        out = _in_parallel([lambda q=q: run_tool("search_tool", {"query": q})
+                            for q in questions], PLACE_CHECK_SECONDS)
+        return [schemas.clean_text(schemas.as_obj(r).get("answer")) for r in out]
+
+    answers = dict(zip(pairs, search(f"Are {a} and {b} in {stops[a][1]} the same place, or two "
+                                     "different places?" for a, b in pairs)))
+    same = {p for p in pairs if _SAME_PLACE.search(answers[p])
+            and not _TWO_PLACES.search(answers[p])}
+    unsaid = list(dict.fromkeys(v for p in pairs if p not in same for v in p))
+    said = dict(zip(unsaid, map(_first_sentence, search(
+        f"What is the official local name of {v} in {stops[v][1]}?" for v in unsaid))))
+    found, log = {}, {}
+    for a, b in pairs:
+        how = ("said to be one" if (a, b) in same
+               else "share an official name" if _share_a_name(a, b, said, names, towns) else "")
+        log[f"{a} / {b}"] = how or "two places"
+        if how:
+            found[a] = found[b] = found.get(a) or found.get(b) or _title_of(a, names) or a
+    obs.log("same_places_checked", run_id=run_id, pairs=log, same=sorted(found))
+    return found
+
+
+def _stops_to_name(plan, prof):
+    """The stops whose local titles the reviewer is asked for."""
+    return list(dict.fromkeys(
+        i["venue"] for d in plan.get("days", []) for i in d.get("items", [])
+        if _is_main_stop(i, prof, _day_town(d, prof)) and not _base_or_journey(i)))
+
+
 def _asked_for(item, prof):
     """The requests an item is there to meet, food and drink aside."""
     towns = places.town_words(prof.get("destination"))
@@ -892,8 +1044,8 @@ def _repeats(plan, prof):
             venue, asked = item["venue"], _asked_for(item, prof)
             # The Christmas market at the basilica is not a second visit to the basilica.
             earlier = next(((v, n) for v, n, a in seen
-                            if a == asked and _same_stop(venue, v, prof, town)), None)
-            if earlier is not None and not any(_same_stop(venue, v, prof, town)
+                            if a == asked and _one_place(venue, v, plan, prof, town)), None)
+            if earlier is not None and not any(_one_place(venue, v, plan, prof, town)
                                                for v, _, _ in this_day):
                 out.append((day, item, earlier))
             this_day.append((venue, day.get("day"), asked))
@@ -910,8 +1062,9 @@ def _duplicate_stops(plan, prof):
     same neighbourhood for dinner twice is fine), and a stop twice in one day is the
     schedule check's business. Each defect starts "Day N:", so it is re-checked after a fix.
     """
-    return [f"Day {day.get('day')}: '{item.get('name')}' repeats {venue} from day {n} — keep "
-            "it on one day and choose another stop here."
+    return [f"Day {day.get('day')}: '{item.get('name')}' repeats {venue} from day {n}"
+            + ("" if _same_stop(venue, item["venue"], prof) else " under another name")
+            + " — keep it on one day and choose another stop here."
             for day, item, (venue, n) in _repeats(plan, prof)]
 
 
@@ -922,20 +1075,23 @@ _REPEAT_ROUNDS = 2
 _REPEAT_RESERVE_SECONDS = 45
 
 
-def _already_in_plan(venue, plan, prof, town="", skip=None):
+def _already_in_plan(venue, plan, prof, town="", skip=None, title=""):
     """Where the itinerary already has `venue`, e.g. "day 3 (House of Terror Museum)", or ''.
 
     Every item of every day counts, `skip` (the one being replaced) aside: its venue, and any
     place its label or note names — "Visit Matthias Church and Fisherman's Bastion" is a
     visit to both.
     """
-    towns = places.town_words(prof.get("destination"), town)
+    towns, names = places.town_words(prof.get("destination"), town), plan.get("local_names")
     for day in plan.get("days", []):
         for item in day.get("items", []):
             if item is skip:
                 continue
             text = f"{item.get('name') or ''}. {item.get('note') or ''}"
-            if (item.get("venue") and places.same_stop(venue, item["venue"], towns)) \
+            if item.get("venue") and (
+                    _one_place(venue, item["venue"], plan, prof, town)
+                    or (places.same_title(title, _title_of(item["venue"], names), towns)
+                        and places.may_be_one(venue, item["venue"], towns))) \
                     or places.names_stop(venue, text, towns):
                 return f"day {day.get('day')} ({item.get('venue') or item.get('name')})"
     return ""
@@ -949,12 +1105,15 @@ def _suggest_replacements(plan, prof, repeats, refused, steps):
         "already has on another day. For each slot, suggest 5 different real places to visit "
         "there instead, best first.\n"
         'Return ONLY JSON: {"slots":[{"slot":1,"options":[{"name":"Visit ...","venue":"...",'
-        '"cost_eur":0,"note":"..."}]}]}\n'
+        '"cost_eur":0,"note":"...","local_title":"..."}]}]}\n'
         "RULES\n"
         "- Never a place in `itinerary` on ANY day, under any name or language, nor one in "
         "`refused`.\n"
-        "- venue: the exact searchable name of ONE real place in the slot's town — a sight, "
-        "museum, market, church, park or similar; no restaurant, neighbourhood or street.\n"
+        "- venue: the exact searchable name of ONE real place in the slot's town, the same "
+        "English name the label uses — a sight, museum, market, church, park or similar; no "
+        "restaurant, neighbourhood or street.\n"
+        "- local_title: the title of the venue's Wikipedia article in the local language; "
+        "local names go here only.\n"
         "- When `not_scheduled_yet` lists something they asked for that could be done in the "
         "slot, make the first options that, labelled plainly as that, with the square, park or "
         "building it is held in as the venue.\n"
@@ -999,14 +1158,33 @@ _REPORTED_SHUT = re.compile(
     r"(?:is|currently|still) under (?:renovation|reconstruction))\b", re.IGNORECASE)
 
 
+# The same in the search's own summary, whose first sentence gives the place's status; later
+# ones speak of a hall, a holiday or a fountain.
+_SAID_SHUT = re.compile(
+    r"\b(?:(?:is|are|remains?|has been|have been) (?:\w+ ){0,2}closed\b(?!\s+(?:on|every|each|mon|tue|"
+    r"wed|thu|fri|sat|sun|at|from|between|during|in the|today|tonight|for the (?:day|night)))|"
+    r"closed (?:since|due|for(?! the (?:day|night)))|"
+    r"no longer (?:open|operat\w+|exists?))", re.IGNORECASE)
+
+
 def _reported_shut(venue, town):
-    """The web source saying a place is shut, or ''.
+    """What the web says when it says a place is shut, or ''.
+
+    The search is asked outright. Looking for set phrases in whatever pages came back found
+    the Museum of Applied Arts closed one hour and not the next, and took "Building A is
+    under reconstruction" for the whole National Gallery; that is kept for when there is no
+    answer.
 
     For a place about to be ADDED, so any such report is enough: there are other suggestions.
     Taking a stop out needs far more (_verified_closures). The map is no evidence either way:
     live, it confirmed the Museum of Applied Arts, with opening hours, years after it closed
     for renovation in 2017.
     """
+    answer = schemas.clean_text(schemas.as_obj(run_tool("search_tool", {
+        "query": f"Is {venue} in {town} open to visitors now, or is it closed?"})).get("answer"))
+    if answer:
+        first = _first_sentence(answer)
+        return first if _SAID_SHUT.search(first) else ""
     towns = places.town_words(town)
     for source in venue_status_sources(venue, town) or []:
         content = source.get("content") or ""
@@ -1040,7 +1218,8 @@ def _held_at(venue, prof):
 
 
 def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
-    """The first suggested place that holds up, as (new item, its map lookup), or None.
+    """The first suggested place that holds up, as (new item, its map lookup, its local
+    title), or None.
 
     Checked in code, in this order: it is a place to visit, and its label is about it; the
     full itinerary does not have it; it was not left out earlier as closed; the map confirms
@@ -1052,14 +1231,16 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
     town = _day_town(day, prof)
     start, length = audit._minutes(item.get("time")), int(item.get("duration_min") or 0)
     date = dates.day_dates(prof).get(day.get("day"))
-    candidates = []
+    candidates, titles = [], {}
     for raw in options:
         one = schemas.validate_draft_plan({"days": [{"day": day.get("day"), "items": [raw]}]})
         if not one:
             continue
         new = one["days"][0]["items"][0]
         new["venue"] = venue = _held_at(new["venue"], prof)
-        where = _already_in_plan(venue, plan, prof, town, skip=item) if venue else ""
+        title = schemas.clean_text(schemas.as_obj(raw).get("local_title"))
+        where = (_already_in_plan(venue, plan, prof, town, skip=item, title=title)
+                 if venue else "")
         if not _is_main_stop(new, prof, town) or _base_or_journey(new):
             refused[venue or new["name"]] = "not one place to visit"
         elif new["name"] and not _label_fits(new["name"], venue,
@@ -1073,6 +1254,7 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
             refused[venue] = "closed"
         elif not any(_same_stop(venue, c["venue"], prof, town) for c in candidates):
             candidates.append(new)
+            titles[venue] = title
     found = _in_parallel([lambda v=c["venue"]: run_tool("maps_tool", {"query": v, "near": town})
                           for c in candidates], PLACE_CHECK_SECONDS)
     known, unknown = [], []           # by whether the opening hours are known
@@ -1100,9 +1282,29 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
     for new, hit in known + unknown:
         shut = _reported_shut(new["venue"], town)
         if not shut:
-            return new, hit
+            return new, hit, titles.get(new["venue"], "")
         refused[new["venue"]] = f"reported closed ({shut})"
     return None
+
+
+def _settle_names(plan, verdict, prof, steps, lookups, hours_seen, coords_seen, asked, **kw):
+    """After a review: learn the stops' local titles, check which stops are another under a
+    second name, and replace those. Returns the plan; `verdict` is brought up to date with
+    it. `asked` keeps the pairs already checked this turn."""
+    before = _duplicate_stops(plan, prof)
+    plan = _learn_names(plan, verdict.get("local_names"), prof, coords_seen)
+    if not _expired(kw.get("deadline"), reserve=_REPEAT_RESERVE_SECONDS):
+        one = _confirm_same_places(plan, prof, coords_seen, asked, lookups, kw.get("run_id"))
+        if one:
+            plan = {**plan, "local_names": {**(plan.get("local_names") or {}), **one}}
+    if _duplicate_stops(plan, prof) == before:
+        return plan
+    plan = _replace_repeats(plan, prof, steps, lookups, hours_seen, coords_seen, **kw)
+    left = _still_true(verdict["must_fix"], plan, prof)
+    left += [d for d in _duplicate_stops(plan, prof) if d not in left]
+    if left or verdict.get("answered"):
+        verdict.update(must_fix=left, verdict="FAIL" if left else "PASS")
+    return plan
 
 
 def _put_in_place(day, item, new):
@@ -1148,25 +1350,29 @@ def _replace_repeats(plan, prof, steps, lookups, hours_seen, coords_seen=None, a
                                         refused)
             if not got:
                 continue
-            new, hit = got
+            new, hit, title = got
             # Put in at once, so the next slot is checked against it too.
             days = [{**d, "items": _put_in_place(d, item, new)}
                     if d.get("day") == day.get("day") else d for d in plan["days"]]
             plan = {**plan, "days": days, "total_cost_eur": sum(
                 i.get("cost_eur", 0) for d in days for i in d["items"])}
+            if title:
+                plan = _learn_names(plan, {new["venue"]: title}, prof, coords_seen)
             lookups.append({"query": new["venue"], "near": hit["near"], "status": "match",
                             "name": hit["place"]["name"], "by": "check"})
             _remember_hours(hours_seen, hit, coords_seen)
             replaced[f"day {day.get('day')}: {item.get('venue')}"] = new["venue"]
             if notes is not None:
+                alias = ("" if _same_stop(earlier[0], item["venue"], prof)
+                         else f" as {earlier[0]}")
                 notes.append(f"Day {day.get('day')}: {new['venue']} replaces "
-                             f"{item.get('venue')}, which is already on day {earlier[1]}.")
+                             f"{item.get('venue')}, which is already on day {earlier[1]}{alias}.")
         obs.log("repeats_replaced", run_id=run_id, replaced=replaced, refused=refused)
     return plan
 
 
 _REPLACED_NOTE = re.compile(r"^Day (?P<day>\d+): (?P<venue>.+?) replaces .+, which is already "
-                            r"on day \d+\.$")
+                            r"on day \d+(?: as .+)?\.$")
 _MOVED_NOTE = re.compile(r"^(?P<venue>.+?) is on day (?P<day>\d+) (?:only:|\()")
 
 
@@ -1185,7 +1391,7 @@ def _current_notes(notes, plan):
 
 
 # Issues code can settle by looking at the plan: a repeat, an early hotel check-in.
-_REPEAT_ISSUE = re.compile(r" repeats .+ from day \d+ — keep it on one day")
+_REPEAT_ISSUE = re.compile(r" repeats .+ from day \d+(?: under another name)? — keep it on one day")
 _CHECKIN_ISSUE = re.compile(r"\bearly\s+check[\s-]?in\b", re.IGNORECASE)
 _REQUEST_ISSUE = re.compile(r'^You asked for ".+", but nothing in the itinerary is scheduled')
 
@@ -2363,6 +2569,8 @@ def _apply_patch(plan, patch):
     # Facts about places, not about days: a stop moved by the edit is checked against them.
     if base.get("opening_hours"):
         out["opening_hours"] = base["opening_hours"]
+    if base.get("local_names"):
+        out["local_names"] = base["local_names"]
     # A stop the planner could not confirm is no more confirmed for having been edited
     # around. Recomputed by venue on the changed days, whatever the editor copied.
     return _carry_unconfirmed(base, out, days=set(changed)), sorted(changed)
@@ -2588,7 +2796,10 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None, closures
         "- The planner cannot verify live ticket prices or real-time opening hours. Price drift "
         "and booking availability are advisory too.\n"
         'Return ONLY JSON: {"verdict":"PASS"|"FAIL","must_fix":[...],"be_aware":[...],'
-        '"fixes":[...],"closed":[...]}\n'
+        '"fixes":[...],"closed":[...],"local_names":{...}}\n'
+        "- local_names: for each stop listed at the end of the message, {\"<stop as written>\":"
+        "\"<the title of its Wikipedia article in the local language>\"}. Places with separate "
+        "articles (a square and the church on it) get different titles. Never a must_fix.\n"
         "- closed: [] unless the message lists stops not confirmed as operating; then follow "
         "its rules for them. A closed stop is not a must_fix.\n"
         "- must_fix: concrete defects the planner could and should correct — impossible timing, a "
@@ -2649,13 +2860,18 @@ def _reflect(prof, draft, steps, run_id=None, found=None, suspect=None, closures
                  "not count. If unsure, leave it out: the stop stays, marked. Do not put these "
                  "in must_fix.\n"
                  + json.dumps(closures, ensure_ascii=False))
+    stops = _stops_to_name(draft, prof)
+    if len(stops) > 1:
+        # One place under two names is a repeat no comparison of the names finds: "Basilica
+        # Square" on day 2 and "Szent István Square" on day 6, live.
+        user += "\n\nStops to give local_names for: " + json.dumps(stops, ensure_ascii=False)
     msgs = [{"role": "system", "content": sys},
             {"role": "user", "content": user}]
     # A reasoning model reviewing a whole plan needs room: too small a completion budget is
     # spent entirely on hidden reasoning, returning nothing parseable. A timeout here must
     # not discard a finished plan, so a failure degrades to a verdict with no issues.
     try:
-        raw = _chat_json(msgs, temperature=0.2, max_tokens=1400)
+        raw = _chat_json(msgs, temperature=0.2, max_tokens=2000)
     except Exception as e:
         if not is_timeout(e):
             raise
@@ -3359,6 +3575,8 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
         # up, so the open-air museum went onto a Monday with its hours never checked.
         if plan.get("day_trip") and not fixed.get("day_trip"):
             fixed["day_trip"] = plan["day_trip"]
+        if plan.get("local_names"):
+            fixed["local_names"] = {**(fixed.get("local_names") or {}), **plan["local_names"]}
         _absorb_day_trip(fixed, prof)          # that day's stops are looked up around its town
         _check_places(fixed, prof, lookups, evidence, hours, {}, run_id, deadline)
         fixed = _move_closed_stops(fixed, prof, hours, extra)
@@ -3379,6 +3597,8 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
                                    suspect=audit.check_costs(fixed, prof)
                                    + audit.check_checkin(fixed, prof),
                                    closures=_closure_candidates(fixed, evidence, set()))
+                fixed = _settle_names(fixed, verdict, prof, steps, lookups, hours, {}, set(),
+                                      notes=extra, run_id=run_id, deadline=deadline)
                 remaining, notes = verdict["must_fix"], verdict["be_aware"]
                 gone = _verified_closures(verdict.get("closed"), evidence, destination)
                 if gone:
@@ -3612,6 +3832,7 @@ def _run_turn(user_prompt, steps, state=None):
     # Stops the planner did not look up are looked up now, before the travel times and the
     # review use the draft; stops still unconfirmed get web sources for the reviewer.
     evidence, judged, removed = {}, set(), []
+    pairs = set()       # stops already checked for being one place; see _settle_names
     destination = prof.get("destination") or ""
     # Before the lookups: a day trip the draft already schedules is not offered again, and
     # that day's stops are looked up around its town.
@@ -3677,6 +3898,9 @@ def _run_turn(user_prompt, steps, state=None):
             obs.log("review_failed", run_id=run_id)
             _unfixed(found)
             break
+        draft = _settle_names(draft, v, prof, steps, lookups, hours_seen, coords_seen, pairs,
+                              avoid=[g["venue"] for g in removed], notes=notes, run_id=run_id,
+                              deadline=deadline)
         judged.update(_plain(x["venue"]) for x in closures)
         # A stop is removed only on a claim that survives checking against its source.
         gone = _verified_closures(v.get("closed"), evidence, destination)
@@ -3756,6 +3980,9 @@ def _run_turn(user_prompt, steps, state=None):
         draft = _remove_closed(draft, removed, destination)
         if day_trip and not draft.get("day_trip"):
             draft = {**draft, "day_trip": day_trip}
+        # Found once, a second name stays known: the rewrite does not carry it.
+        draft = {**draft, "local_names": {**(draft.get("local_names") or {}),
+                                          **(previous_draft.get("local_names") or {})}}
         # A fix that replaced a closed stop's day with the suggested trip has scheduled it.
         if _absorb_day_trip(draft, prof):
             day_trip = None

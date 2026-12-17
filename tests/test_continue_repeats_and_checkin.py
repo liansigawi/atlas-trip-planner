@@ -62,7 +62,8 @@ def _option(venue, name=None):
     return {"name": name or f"Visit {venue}", "venue": venue, "cost_eur": 8, "note": "Worth it."}
 
 
-def _continue(mod, plan, rounds, maps=None, sources=None, rewrite=None, critic=PASS):
+def _continue(mod, plan, rounds, maps=None, sources=None, rewrite=None, critic=PASS,
+              answers=None):
     """One "continue". `rounds` are the places suggested for each slot, per round; `rewrite`
     the plan a full repair returns. Returns (plan, response, calls, what was suggested to)."""
     calls, asked = [], []
@@ -83,6 +84,9 @@ def _continue(mod, plan, rounds, maps=None, sources=None, rewrite=None, critic=P
         return _done(copy.deepcopy(rewrite or plan))
 
     def fake_tool(tool, i):
+        if tool == "search_tool":                          # {part of the question: its answer}
+            return {"ok": True, "answer": next((a for q, a in (answers or {}).items()
+                                                if q in i["query"]), None)}
         found = (maps or {}).get(i["query"], {"name": i["query"], "open_hours": "Mo-Su 10:00-18:00"})
         if not found:
             return {"ok": True, "status": "no_match", "query": i["query"], "near": i["near"]}

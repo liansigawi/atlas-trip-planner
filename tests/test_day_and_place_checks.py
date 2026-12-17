@@ -96,8 +96,9 @@ def _run(mod, profile, planner, critic, maps=None, sources=None):
 
     looked_up = []
     with patch.object(mod, "_chat_json", fake_json), \
-         patch.object(mod, "run_tool", lambda t, i: (looked_up.append(dict(i)),
-                                                     fake_tool(t, i))[1]), \
+         patch.object(mod, "run_tool", lambda t, i: (
+             {"ok": True} if t == "search_tool"           # a search that finds nothing
+             else (looked_up.append(dict(i)), fake_tool(t, i))[1])), \
          patch.object(mod, "venue_status_sources",
                       lambda venue, town="": (sources or {}).get(venue, [])), \
          patch.object(mod, "_safe_geocode", lambda x: {"lat": 47.5, "lon": 19.04}), \

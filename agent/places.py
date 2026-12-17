@@ -373,6 +373,28 @@ def same_stop(a, b, towns=()):
     return len(words_a) >= 2
 
 
+def head_kind(name):
+    """What a name says the place is: its last kind word, so "Basilica Square" is a square
+    and "Dohány Street Synagogue" a synagogue."""
+    return next((k for k in (kind_of(w) for w in reversed(tokens(name))) if k), None)
+
+
+def may_be_one(a, b, towns=()):
+    """Whether two different names could be one place's. Not when they say two kinds of place
+    (a church and the square before it), or when one is the other with more said (the City
+    Park and the City Park ice rink)."""
+    kinds = {head_kind(a), head_kind(b)} - {None}
+    words_a, words_b = set(tokens(a)) - set(towns), set(tokens(b)) - set(towns)
+    return len(kinds) < 2 and not (words_a < words_b or words_b < words_a)
+
+
+def same_title(a, b, towns=()):
+    """Whether two local-language article titles are one, "(Budapest)" and the like aside. A
+    title that is only the town's name says nothing."""
+    a, b = (tokens(re.sub(r"\([^)]*\)", " ", t or "")) for t in (a, b))
+    return bool(a) and a == b and not set(a) <= set(towns)
+
+
 def names_stop(name, text, towns=()):
     """Whether free text (an item's label or note) names the stop `name` in full: "Visit
     Matthias Church and Fisherman's Bastion" names Fisherman's Bastion."""

@@ -8,6 +8,7 @@ Deliberately conservative: anything not clearly a date is None, and callers carr
 they did before. A wrong date is worse than none — it would move a day or close a museum.
 """
 import datetime
+import math
 import re
 
 _MONTHS = {name: number for number, names in enumerate(
@@ -168,3 +169,39 @@ def short(date):
 def long(date):
     """'Saturday 18 December 2027'."""
     return f"{date:%A} {date.day} {date:%B} {date.year}"
+
+
+def sunset(date, lat, lon, timezone):
+    """Minutes after local midnight at which the sun sets on `date`, or None.
+
+    The NOAA solar calculation (accurate to a minute or two away from the poles), put on the
+    local clock with the place's timezone so daylight saving is right. None where the sun does
+    not set that day, or the timezone is unknown or cannot be read: callers then check nothing
+    against sunset rather than guess at it.
+    """
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    except ImportError:
+        return None
+    try:
+        zone = ZoneInfo(timezone)
+        lat, lon = float(lat), float(lon)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return None     # no such zone, no timezone database, or no coordinates
+    noon = datetime.datetime(date.year, date.month, date.day, 12)
+    offset = zone.utcoffset(noon)
+    if offset is None:
+        return None
+    g = 2 * math.pi / (366 if date.year % 4 == 0 else 365) * (date.timetuple().tm_yday - 1)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                       - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g)
+            - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+            - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    phi = math.radians(lat)
+    cos_ha = (math.cos(math.radians(90.833)) / (math.cos(phi) * math.cos(decl))
+              - math.tan(phi) * math.tan(decl))
+    if not -1 <= cos_ha <= 1:
+        return None
+    utc = 720 - 4 * (lon - math.degrees(math.acos(cos_ha))) - eqtime
+    return round(utc + offset.total_seconds() / 60) % (24 * 60)

@@ -707,6 +707,23 @@ def hours_on(spec, weekday, date=None):
     return found if found is not None else []
 
 
+# A seasonal market or fair, named in an item's label: it is held outside the building its
+# venue may name, and keeps its own hours.
+_SEASONAL_EVENT = re.compile(r"\b(?:(?:christmas|xmas|advent|winter|holiday|easter)\s+"
+                             r"(?:markets?|fairs?|festivals?)|fairs?|festivals?)\b", re.IGNORECASE)
+
+
+def venue_hours_apply(item):
+    """Whether the opening hours looked up for an item's venue are the item's own.
+
+    Not for a seasonal market or fair the venue does not name: live, "St Stephen's Basilica
+    Christmas Market" had the church as its venue, and the market at 18:30 was called closed
+    because the church closes at 13:00 on Saturdays. The market is on the square outside it.
+    """
+    return not _SEASONAL_EVENT.search(item.get("name") or "") \
+        or bool(_SEASONAL_EVENT.search(item.get("venue") or ""))
+
+
 def check_opening_hours(plan, hours_by_venue, profile=None):
     """Flag items scheduled outside hours a real lookup actually returned.
 
@@ -727,7 +744,7 @@ def check_opening_hours(plan, hours_by_venue, profile=None):
         for it in day.get("items", []):
             spec = lookup.get((it.get("venue") or "").strip().lower())
             start = _minutes(it.get("time"))
-            if not spec or start is None:
+            if not spec or start is None or not venue_hours_apply(it):
                 continue
             end = start + max(0, int(it.get("duration_min") or 0))
             spans = hours_on(spec, weekday, on[n]) if weekday is not None else None
@@ -757,6 +774,160 @@ def check_opening_hours(plan, hours_by_venue, profile=None):
                                 f"{_hhmm(start)}-{_hhmm(end)} but {it.get('venue')} "
                                 f"opens {spec}.")
     return problems
+
+
+# --- Timing the traveller asked for ----------------------------------------------------
+# "Lunch no earlier than 1:00 PM", "the Christmas markets after sunset": a wish about when a
+# kind of activity starts, held as a rule on the plan (schemas.time_rules) and checked here on
+# every day. Live, an edit asking for both changed days 1 and 2 and left a market at 09:30 on
+# day 4 and lunch at 12:00 on day 5, and said nothing about either.
+SUNSET = "sunset"
+
+
+def _rule_words(what):
+    from . import places
+    return {_stem(w) for w in places.tokens(what) if w not in _REQUEST_FILLER}
+
+
+def rule_applies(item, rule, day_number):
+    """Whether a timing rule is about this item: everything its "what" names is in the item's
+    label or venue ("Christmas market" is not the food market at the Central Market Hall),
+    on a day the rule covers. The note is not read: it mentions what is merely nearby, and a
+    free morning's note says "before lunch"."""
+    from . import places
+    if rule.get("days") and day_number not in rule["days"]:
+        return False
+    name = item.get("name") or ""
+    if is_transfer(name) or is_overnight(item):
+        return False
+    words = _rule_words(rule.get("what"))
+    have = {_stem(w) for w in places.tokens(f"{name} {item.get('venue') or ''}")}
+    return bool(words) and all(_asks_same(w, have) for w in words)
+
+
+def _bound(value, sunset):
+    """A rule's limit in minutes: a clock time, or that day's sunset; None when there is none
+    or the sunset is unknown."""
+    if not value:
+        return None
+    return sunset if value == SUNSET else _minutes(value)
+
+
+def rule_phrase(rule):
+    """"lunch no earlier than 13:00", "Christmas markets after sunset where possible"."""
+    parts = []
+    for key, sun, clock in (("not_before", "after sunset", "no earlier than"),
+                            ("not_after", "before sunset", "no later than")):
+        value = rule.get(key)
+        if value:
+            parts.append(sun if value == SUNSET else f"{clock} {value}")
+    days = rule.get("days") or []
+    on = (f" on day {days[0]}" if len(days) == 1 else
+          " on days " + ", ".join(map(str, days[:-1])) + f" and {days[-1]}" if days else "")
+    return (f"{rule.get('what')} {' and '.join(parts)}{on}"
+            + (" where possible" if rule.get("preferred") else ""))
+
+
+def breaks_rule(item, day_number, rule, sunset=None):
+    """(earliest, latest) start the rule allows when this item's start breaks it, else None."""
+    start = _minutes(item.get("time"))
+    if start is None or not rule_applies(item, rule, day_number):
+        return None
+    after, before = _bound(rule.get("not_before"), sunset), _bound(rule.get("not_after"), sunset)
+    if (after is not None and start < after) or (before is not None and start > before):
+        return after, before
+    return None
+
+
+def meets_rules(item, day_number, rules, sunsets=None):
+    """Whether an item's start keeps every timing rule about it (True when none is)."""
+    sun = (sunsets or {}).get(day_number)
+    return not any(breaks_rule(item, day_number, r, sun) for r in rules or [])
+
+
+def _day_window(plan, day, profile):
+    """(earliest, latest, why_early, why_late) any activity can be on this day: after the
+    arrival transfer on day 1, before the departure transfer on the last day."""
+    profile = profile or {}
+    days = plan.get("days") or []
+    timed = [i for i in day.get("items", []) if _minutes(i.get("time")) is not None]
+    early, late, why_early, why_late = 0, 24 * 60, "", ""
+    if days and day is days[0]:
+        start = profile.get("start_point") or ""
+        arrival = next((i for i in timed[:2] if is_transfer(i.get("name") or "")
+                        and (is_airport(f"{i.get('name')} {i.get('venue_from')}")
+                             or (start and start.lower() in (i.get("name") or "").lower()))),
+                       None)
+        if arrival:
+            early = _minutes(arrival["time"]) + _duration_of(arrival)
+            why_early = f"the day starts after the {arrival['time']} transfer from {start or 'the airport'}"
+        elif _clock_in(profile.get("start_time")) is not None:
+            early = _clock_in(profile.get("start_time"))
+            why_early = f"you arrive at {_hhmm(early)}"
+    if day is _last_day(days) and timed:
+        last = timed[-1]
+        end_point = profile.get("end_point") or ""
+        if is_transfer(last.get("name") or "") and (
+                is_airport(last.get("venue")) or (end_point and end_point.lower() in
+                                                  (last.get("venue") or "").lower())):
+            late = _minutes(last["time"])
+            why_late = f"you leave for {last.get('venue') or end_point} at {last['time']}"
+    return early, late, why_early, why_late
+
+
+def time_rule_findings(plan, rules, sunsets=None, hours_by_venue=None, profile=None):
+    """What the timing rules find on every day, as (open, impossible) lines.
+
+    `open` are items breaking a rule that their day has room to keep: traveller-readable
+    defects, which an edit, a fix or a "continue" can act on. `impossible` are those their day
+    cannot keep — the flight leaves first, or the place is shut by then — said once, with
+    why, and never sent back for a fix that cannot succeed.
+    """
+    from . import dates
+    if not rules:
+        return [], []
+    sunsets = sunsets or {}
+    on = dates.day_dates(profile) if profile else {}
+    lookup = {k.strip().lower(): v for k, v in (hours_by_venue or {}).items() if v}
+    found, impossible = [], []
+    for day in plan.get("days", []):
+        n = day.get("day")
+        sun = sunsets.get(n)
+        for item in day.get("items", []):
+            for rule in rules:
+                broken = breaks_rule(item, n, rule, sun)
+                if broken is None:
+                    continue
+                after, before = broken
+                name, start = item.get("name") or "item", item.get("time")
+                length = _duration_of(item)
+                early, late, why_early, why_late = _day_window(plan, day, profile)
+                lo, hi = max(early, after or 0), min(before if before is not None else 24 * 60,
+                                                     late - length)
+                why = ""
+                if lo > hi:
+                    why = why_late if after is not None and after + length > late else why_early
+                spec = lookup.get((item.get("venue") or "").strip().lower())
+                if not why and spec and n in on and venue_hours_apply(item):
+                    spans = hours_on(spec, on[n].weekday(), on[n])
+                    if spans is not None and not any(max(lo, o) + length <= c
+                                                     and max(lo, o) <= hi for o, c in spans):
+                        shown = ", ".join(f"{_hhmm(o)}-{_hhmm(c)}" for o, c in spans)
+                        why = (f"{item.get('venue')} is open {shown} that day" if shown
+                               else f"{item.get('venue')} is closed that day")
+                if why:
+                    impossible.append(f"Day {n}: '{name}' stays at {start} — you asked for "
+                                      f"{rule_phrase(rule)}, but {why}.")
+                    continue
+                side = ""
+                if after is not None and _minutes(start) < after and rule.get("not_before") == SUNSET:
+                    side = f", before sunset ({_hhmm(sun)})"
+                elif before is not None and _minutes(start) > before and \
+                        rule.get("not_after") == SUNSET:
+                    side = f", after sunset ({_hhmm(sun)})"
+                found.append(f"Day {n}: '{name}' starts at {start}{side}, but you asked for "
+                             f"{rule_phrase(rule)}.")
+    return list(dict.fromkeys(found)), list(dict.fromkeys(impossible))
 
 
 # --- Salvage ------------------------------------------------------------------------------

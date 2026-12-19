@@ -167,15 +167,21 @@ def _abort_plan(prof, steps, run_id, reason="the run deadline was reached", venu
     return plan
 
 
-def _chat_json(messages, temperature, max_tokens, repairs=1):
+def _chat_json(messages, temperature, max_tokens, repairs=1, salvage=None):
     """One JSON LLM turn with a bounded repair loop. Returns a parsed value or None.
 
     If the model returns non-JSON, ask once more for a JSON-only reply before giving up.
     The repair is not logged as a separate step, so the trace stays at one step per
     logical turn, and the retry count is small so a misbehaving model can't run up cost.
+    `salvage(raw)` first gets what it can from a reply cut off at `max_tokens`: asked again,
+    the model writes the same reply and is cut off at the same place.
     """
     raw = chat(messages, json_mode=True, temperature=temperature, max_tokens=max_tokens)
     obj = parse_json(raw)
+    if obj is None and salvage is not None:
+        obj = salvage(raw)
+        if obj is not None:
+            return obj
     attempts = 0
     while obj is None and attempts < repairs and not wall_exceeded():
         # A repair is a second call, and one begun past the wall still gets the minimum
@@ -470,9 +476,28 @@ def _resume_phrase(conversation):
     """
     text = (_latest_user_message(conversation) or conversation or "")
     text = text.strip().lower().strip(".!?, ")
-    if text in _RESUME:
+    if text in _RESUME or _misspelt(text, "continue"):
         return "resume"
     return "recheck" if text in _RECHECK else ""
+
+
+def _misspelt(word, target):
+    """One word within two typing slips of `target` ("contniue", "continur", "coninue"): a
+    misspelt "continue" carries no instruction, and sent to intake it reached the editor,
+    which re-applied the previous request to one day."""
+    if not word.isalpha() or len(word) < len(target) - 2 or word == target:
+        return False
+    a, b = word, target
+    rows = [list(range(len(b) + 1))]
+    for i in range(1, len(a) + 1):
+        row = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            row[j] = min(rows[-1][j] + 1, row[j - 1] + 1,
+                         rows[-1][j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                row[j] = min(row[j], rows[-2][j - 2] + 1)
+        rows.append(row)
+    return rows[-1][-1] <= 2
 
 
 # Fields whose change means a genuinely different trip. `style` is deliberately excluded:
@@ -742,10 +767,477 @@ def _is_computed_defect(text):
 
 
 def _computed_defects(plan, prof, hours_seen=None):
-    """Every defect code can prove: timing, the days asked for, hours a lookup returned, and
-    a stop scheduled on more than one day."""
+    """Every defect code can prove: timing, the days asked for, hours a lookup returned, a
+    stop scheduled on more than one day, and an activity starting when the traveller asked it
+    not to that its day has room to change."""
     return (audit.check_schedule(plan, prof) + audit.check_days(plan, prof)
-            + audit.check_opening_hours(plan, hours_seen, prof) + _duplicate_stops(plan, prof))
+            + audit.check_opening_hours(plan, hours_seen, prof) + _duplicate_stops(plan, prof)
+            + _rule_findings(plan, prof, hours_seen)[0])
+
+
+# ---------- Timing the traveller asked for ----------
+def _plan_sunsets(plan):
+    """{day: minutes} of the sunsets saved with a plan's timing rules."""
+    out = {}
+    for day, clock in (schemas.as_obj(plan).get("sunset") or {}).items():
+        minutes = audit._minutes(clock)
+        if minutes is not None and str(day).isdigit():
+            out[int(day)] = minutes
+    return out
+
+
+def _rule_findings(plan, prof, hours=None):
+    """(open, impossible) lines for the plan's timing rules (audit.time_rule_findings), judged
+    against the hours given or, without them, those saved with the plan."""
+    rules = schemas.as_obj(plan).get("time_rules")
+    if not rules:
+        return [], []
+    return audit.time_rule_findings(plan, rules, _plan_sunsets(plan),
+                                    hours or plan.get("opening_hours"), prof)
+
+
+def _trip_sunsets(prof):
+    """{day: minutes} of the sunset at the destination on each day of the trip; {} when the
+    dates, the place or its timezone are unknown."""
+    on = dates.day_dates(prof)
+    hit = _safe_geocode(prof.get("destination") or "") if on else None
+    if not hit or not hit.get("timezone"):
+        return {}
+    out = {}
+    for n, date in on.items():
+        minutes = dates.sunset(date, hit.get("lat"), hit.get("lon"), hit["timezone"])
+        if minutes is not None:
+            out[n] = minutes
+    return out
+
+
+def _sunset_line(prof, sunsets):
+    """"Sunset: day 1 (Fri 17 Dec) 15:54; ...", or ''."""
+    on = dates.day_dates(prof)
+    return "; ".join(f"day {n} ({dates.short(on[n])}) {audit._hhmm(m)}" if n in on
+                     else f"day {n} {audit._hhmm(m)}" for n, m in sorted((sunsets or {}).items()))
+
+
+def _rule_key(rule):
+    return frozenset(audit._rule_words(rule.get("what"))), tuple(rule.get("days") or ())
+
+
+def _merge_rules(old, new):
+    """The timing rules in force after an edit: a new rule replaces an earlier one about the
+    same thing, and one with no limit lifts it."""
+    out = {_rule_key(r): r for r in old or []}
+    for rule in new or []:
+        out.pop(_rule_key(rule), None)
+        if rule.get("not_before") or rule.get("not_after"):
+            out[_rule_key(rule)] = rule
+    return list(out.values())
+
+
+def _with_rules(plan, rules, sunsets):
+    """`plan` carrying these timing rules, and the sunsets when a rule names sunset."""
+    out = {k: v for k, v in plan.items() if k not in ("time_rules", "sunset")}
+    if rules:
+        out["time_rules"] = rules
+        if sunsets and any(audit.SUNSET in (r.get("not_before"), r.get("not_after"))
+                           for r in rules):
+            out["sunset"] = {str(n): audit._hhmm(m) for n, m in sorted(sunsets.items())}
+    return out
+
+
+def _item_key(item):
+    return _plain(item.get("name")), _plain(item.get("venue"))
+
+
+def _by_start(items):
+    """Items in order of their start; None when one has no time to order by."""
+    starts = [audit._minutes(i.get("time")) for i in items]
+    if None in starts:
+        return None
+    return [i for _, _, i in sorted(zip(starts, range(len(items)), items),
+                                    key=lambda x: (x[0], x[1]))]
+
+
+_MEAL_WORDS = ("breakfast", "brunch", "lunch", "dinner", "supper", "coffee", "cafe")
+# Time with nothing booked. Whole words: audit.is_flexible also takes "rest" in "restaurant".
+_FREE_TIME = re.compile(r"\b(?:free\s+(?:time|morning|afternoon|evening)|at leisure|"
+                        r"leisure time|downtime|rest|buffer|flexible|unstructured|optional)\b",
+                        re.IGNORECASE)
+
+
+def _is_free_time(item):
+    return bool(_FREE_TIME.search(item.get("name") or ""))
+
+
+def _meal_word(name):
+    words = places.tokens(name)
+    return next((w for w in _MEAL_WORDS if w in words), None)
+
+
+def _pair_items(old, new):
+    """{id(new item): the old item it is}, one to one: the same label and venue first, then
+    the only one left at the same venue doing the same thing ("Lunch at a local bistro" and
+    "Late lunch at a local bistro"), as an editor may reword what it moves."""
+    left, pairs = list(old), {}
+    for item in new:
+        same = next((o for o in left if _item_key(o) == _item_key(item)), None)
+        if same is not None:
+            pairs[id(item)] = same
+            left.remove(same)
+    for item in new:
+        if id(item) in pairs:
+            continue
+        venue, meal = _plain(item.get("venue")), _meal_word(item.get("name"))
+        close = [o for o in left if venue and _plain(o.get("venue")) == venue
+                 and _meal_word(o.get("name")) == meal and _is_free_time(o) == _is_free_time(item)]
+        if len(close) == 1:
+            pairs[id(item)] = close[0]
+            left.remove(close[0])
+    return pairs
+
+
+def _free_slot(item, items):
+    """Whether `item` at its time overlaps none of `items`."""
+    start = audit._minutes(item.get("time"))
+    if start is None:
+        return False
+    end = start + audit._duration_of(item)
+    spans = [(audit._minutes(i.get("time")), audit._duration_of(i)) for i in items]
+    return all(s + d <= start or s >= end for s, d in spans if s is not None)
+
+
+def _same_activities(before, after):
+    """For a change about timing only, `after` with each day keeping the activities it had:
+    their times, and how the editor reworded them, are the edit's.
+
+    Live, asked for lunch no earlier than 13:00 and the markets after sunset, the editor
+    copied day 4's Basilica market onto day 2's evening; told it was then a repeat, it put a
+    market it named itself on day 4 and dropped day 4's lunch and café. So a stop or meal
+    put on a day that did not have it is taken off again, and one taken off a day goes back
+    at its old time — the check after (_revise) then finds what still clashes. Free time may
+    come and go: it is what a moved activity leaves, or fills. So may a leg between two stops.
+    """
+    old_days = {d.get("day"): d for d in before.get("days", [])}
+    days = []
+    for day in after.get("days", []):
+        old = old_days.get(day.get("day"))
+        if not old:
+            days.append(day)
+            continue
+        pairs = _pair_items(old.get("items", []), day.get("items", []))
+        items = [i for i in day.get("items", []) if id(i) in pairs or _is_free_time(i)
+                 or audit.is_transfer(i.get("name"))]
+        kept = [id(o) for o in pairs.values()]
+        left = [o for o in old.get("items", []) if id(o) not in kept]
+        items += [o for o in left if not _is_free_time(o)]
+        # Free time the edit dropped comes back where nothing else now is.
+        items += [o for o in left if _is_free_time(o) and _free_slot(o, items)]
+        days.append(dict(day, items=_by_start(items) or items))
+    return {**after, "days": days,
+            "total_cost_eur": sum(int(i.get("cost_eur") or 0) for d in days
+                                  for i in d.get("items", []))}
+
+
+def _hard_defects(plan, prof, hours=None):
+    """The defects free time cannot fix: every computed one but a gap."""
+    return {d for d in _computed_defects(plan, prof, hours) if " unaccounted between " not in d}
+
+
+def _rule_target(item, n, rules, sunsets):
+    """The nearest start an item's OWN timing rules allow: its time when it keeps them, else
+    the limit of each it breaks — 13:00 for a lunch at 12:00 asked to be no earlier. Another
+    rule's limit never counts: live, lunches went to 16:30 and 18:30, the markets' cutoff."""
+    start = audit._minutes(item.get("time"))
+    target = start
+    for rule in rules or []:
+        broken = audit.breaks_rule(item, n, rule, (sunsets or {}).get(n))
+        if broken is None:
+            continue
+        after, before = broken
+        # On the quarter hour, as an itinerary is written: the market goes to 16:00, not to
+        # the sunset's 15:54.
+        if after is not None and start < after:
+            target = max(target, -(-after // 15) * 15)
+        if before is not None and start > before:
+            target = min(target, before // 15 * 15)
+    return target
+
+
+_MIN_FREE_PART = 30      # minutes; a shorter scrap of cut-up free time is dropped
+
+
+# Minutes an activity may be pushed back to make room for another: two markets after 16:30
+# on one day put dinner from 19:00 to 20:30; live, an editor moved dinner from 17:30 to 22:00.
+_MAX_PUSH = 90
+
+
+def _placed(items, out_item, item, start, push=True, fixed=None, holds=None):
+    """`items` without `out_item` and with `item` at `start`: free time it falls in is cut
+    around it and, with `push`, the activities after it are pushed back only as far as they
+    now overlap — 90 minutes at most. None when a journey would have to move (it meets a flight
+    or a check-in), or something would be pushed further: live, dinner went to 22:00. Nor
+    is anything `fixed(item)` says must stay. Starting at the same time as `item`, it goes
+    first and is pushed — unless `holds(it)`: the slot is its own, and `item` comes after."""
+    item = dict(item, time=audit._hhmm(start))
+    end = start + audit._duration_of(item)
+    rest = []
+    for i in items:
+        if i is out_item:
+            continue
+        s, d = audit._minutes(i.get("time")), audit._duration_of(i)
+        if s is not None and _is_free_time(i) and s < end and start < s + d:
+            if start - s >= _MIN_FREE_PART:
+                rest.append(dict(i, duration_min=start - s))
+            if s + d - end >= _MIN_FREE_PART:
+                rest.append(dict(i, time=audit._hhmm(end), duration_min=s + d - end))
+            continue
+        rest.append(i)
+    first = [i for i in rest if holds is not None and holds(i)]
+    ordered = _by_start(first + [item] + [i for i in rest if not any(i is f for f in first)])
+    if ordered is None:
+        return None
+    out, reach, after = [], 0, False
+    for i in ordered:
+        s, d = audit._minutes(i.get("time")), audit._duration_of(i)
+        after = after or i is item
+        if after and i is not item and s < reach:
+            if audit.is_transfer(i.get("name")) or not (push or _is_free_time(i)) \
+                    or (fixed is not None and fixed(i)):
+                return None
+            if _is_free_time(i):
+                if s + d - reach < _MIN_FREE_PART:
+                    continue
+                i, d = dict(i, time=audit._hhmm(reach), duration_min=s + d - reach), s + d - reach
+            elif reach - s > _MAX_PUSH:
+                return None
+            else:
+                i = dict(i, time=audit._hhmm(reach))
+            s = reach
+        out.append(i)
+        reach = max(reach, s + d)
+    return out
+
+
+def _make_way(day, now, orig, pairs, n, rules, sunsets, attempt):
+    """Put `orig`, which met the request, back at its time by moving out of the way what the
+    edit moved there, each to the earliest time after it that its own rules allow and the
+    day has room for. Whether it did.
+
+    Live, the market at Basilica Square was at 16:30 already; the editor gave its slot to the
+    Vörösmarty market, moved from 11:00, and pushed it to 21:00. The Basilica market goes back
+    to 16:30, and the Vörösmarty one to the first time after that it fits (18:00, dinner
+    pushed to 19:30). Only what the edit was asked to move is moved out of the way, and only
+    if that costs it less than `orig` gains."""
+    start = audit._minutes(orig.get("time"))
+    end = start + audit._duration_of(orig)
+    blockers = [i for i in day["items"] if i is not now and not _is_free_time(i)
+                and id(i) in pairs and not audit.meets_rules(pairs[id(i)], n, rules, sunsets)
+                and audit._minutes(i.get("time")) is not None
+                and audit._minutes(i.get("time")) < end
+                and start < audit._minutes(i.get("time")) + audit._duration_of(i)]
+    if not blockers:
+        return False
+    items = _placed([i for i in day["items"] if not any(i is b for b in blockers)], now, orig,
+                    start, push=False)
+    def kept(i):                       # what was put back stays where it was put
+        return _item_key(i) == _item_key(orig) and audit._minutes(i.get("time")) == start
+    # What moves out must end up nearer its own earliest time than `orig` is from its old one:
+    # a café pushed 30 minutes by a lunch moved to 13:00 does not send that lunch to 15:00.
+    away = abs(audit._minutes(now.get("time")) - start)
+    for blocker in blockers:
+        if items is None:
+            return False
+        first = _rule_target(pairs[id(blocker)], n, rules, sunsets)
+        items = next((t for t in (_placed(items, None, blocker, at, fixed=kept)
+                                  for at in range(first, first + away, 15)) if t is not None
+                      and _overlap_free(t)), None)
+    return items is not None and attempt(day, items)
+
+
+def _overlap_free(items):
+    """Whether no two timed items overlap."""
+    spans = sorted((audit._minutes(i.get("time")), audit._duration_of(i)) for i in items
+                   if audit._minutes(i.get("time")) is not None)
+    return all(spans[k][0] + spans[k][1] <= spans[k + 1][0] for k in range(len(spans) - 1))
+
+
+def _keep_in_place(before, after, prof, hours=None):
+    """`after` with every activity as near as its own rules allow to where it was before the
+    edit, where nothing else the edit did is in the way.
+
+      * One that met the request goes back to its time. Live, asked for lunch no earlier than
+        13:00, the editor moved day 2's lunch from 13:30 to 14:00, and its coffee with it.
+      * One that did not goes to the nearest time its own rule allows, or within the hour
+        after. Live, asked for markets after 16:30 and lunch not before 13:00, the editor put
+        day 1's lunch at 16:30 and day 6's at 18:30, by the markets' cutoff.
+      * One still breaking its rule may swap places with another activity of its day: a
+        market at 10:30 with the museum at 16:30.
+    A move is kept only if it adds no defect code can find — an overlap, a closed door, a
+    broken rule — but a gap is no reason not to: free time fills it (_fill_gaps). Free time
+    is cut around what is put back, and what follows is pushed back only as far as it must.
+    A day that met the request and still has its activities goes back whole: live, a rewrite
+    put day 3's bath at 18:30 and dinner at 20:30, and neither could go back alone.
+    """
+    rules, sunsets = after.get("time_rules") or [], _plan_sunsets(after)
+    old_days = {d.get("day"): d for d in before.get("days", [])}
+    plan = {**after, "days": [dict(d, items=list(d.get("items", [])))
+                              for d in after.get("days", [])]}
+    found = _hard_defects(plan, prof, hours)
+
+    def attempt(day, items):
+        """Give `day` these items if that adds no defect; whether it did."""
+        nonlocal found
+        if items is None:
+            return False
+        kept, day["items"] = day["items"], items
+        defects = _hard_defects(plan, prof, hours)
+        if defects <= found:
+            found = defects
+            return True
+        day["items"] = kept
+        return False
+
+    for day in plan["days"]:
+        old = old_days.get(day.get("day"))
+        n = day.get("day")
+        if not old or (old.get("items") == day["items"]
+                       and all(audit.meets_rules(i, n, rules, sunsets) for i in day["items"])):
+            continue
+        old_items = old.get("items", [])
+        pairs = _pair_items(old_items, day["items"])
+        paired = {id(o) for o in pairs.values()}
+        same = all(id(i) in pairs for i in day["items"] if not _is_free_time(i)) \
+            and all(id(o) in paired for o in old_items if not _is_free_time(o))
+        if old_items != day["items"] and same \
+                and all(audit.meets_rules(i, n, rules, sunsets) for i in old_items) \
+                and attempt(day, list(old_items)):
+            continue
+        for _ in range(3):              # one putting back can make room for another
+            moved = False
+            for orig in sorted(old_items, key=lambda i: audit._minutes(i.get("time")) or 0):
+                pairs = _pair_items(old_items, day["items"])
+                now = next((i for i in day["items"] if pairs.get(id(i)) is orig), None)
+                if now is None or now not in day["items"] or _is_free_time(orig) \
+                        or audit._minutes(orig.get("time")) is None:
+                    continue
+                fits = audit.meets_rules(orig, n, rules, sunsets)
+                target = _rule_target(orig, n, rules, sunsets)
+                at = audit._minutes(now.get("time"))
+                if fits:
+                    if now == orig:
+                        continue
+                    tries = [target]
+                elif at is not None and audit.meets_rules(now, n, rules, sunsets) \
+                        and target <= at <= target + 60:
+                    continue                    # the edit put it near enough already
+                else:
+                    tries = [t for t in range(target, target + 61, 15) if t != at]
+                # Put back where it was, only free time gives way: pushing others back
+                # would just move them from where they were instead. Moved on, it pushes
+                # back what it runs into, but takes no start from what already met it.
+                def holds(i, old_items=old_items, n=n):
+                    o = _pair_items(old_items, [i]).get(id(i))
+                    return o is not None and o.get("time") == i.get("time") \
+                        and audit.meets_rules(o, n, rules, sunsets)
+                for t in tries:
+                    if attempt(day, _placed(day["items"], now, orig, t, push=not fits,
+                                            holds=holds)):
+                        moved = True
+                        break
+                else:
+                    if fits and _make_way(day, now, orig, pairs, n, rules, sunsets, attempt):
+                        moved = True
+            if not moved:
+                break
+        # Still breaking its rule: swap with an activity of the day whose slot keeps it.
+        for item in list(day["items"]):
+            if item not in day["items"] or audit.meets_rules(item, n, rules, sunsets):
+                continue
+            for other in list(day["items"]):
+                if other is item or _is_free_time(other) or audit.is_meal(other.get("name")) \
+                        or audit.is_transfer(other.get("name")):
+                    continue
+                a, b = dict(item, time=other["time"]), dict(other, time=item["time"])
+                if not audit.meets_rules(a, n, rules, sunsets):
+                    continue
+                trial = _by_start([a if i is item else b if i is other else i
+                                   for i in day["items"]])
+                if attempt(day, trial):
+                    break
+    plan["total_cost_eur"] = sum(int(i.get("cost_eur") or 0)
+                                 for d in plan["days"] for i in d.get("items", []))
+    return plan
+
+
+def _fill_gaps(before, plan, prof):
+    """`plan` with each gap the edit opened (over 90 minutes with nothing in it) given over to
+    free time; a gap the plan already had is left as it was."""
+    had = {d for d in audit.check_schedule(before, prof) if " unaccounted between " in d}
+    days = []
+    for day in plan.get("days", []):
+        items = list(day.get("items", []))
+        timed = _by_start(items)
+        if timed is None:
+            days.append(day)
+            continue
+        out = []
+        for k, i in enumerate(timed):
+            i = out.pop() if out and out[-1].get("_was") is i else i
+            nxt = timed[k + 1] if k + 1 < len(timed) else None
+            if nxt is None:
+                out.append(i)
+                continue
+            end = audit._minutes(i.get("time")) + audit._duration_of(i)
+            gap = audit._minutes(nxt.get("time")) - end
+            line = (f"Day {day.get('day')}: {gap} min unaccounted between '{i.get('name')}' and "
+                    f"'{nxt.get('name')}' — fill it or say it is free time.")
+            if gap <= audit._MAX_GAP_MIN or line in had:
+                out.append(i)
+            elif _is_free_time(i):                       # free time runs on into it
+                out.append(dict(i, duration_min=audit._duration_of(i) + gap))
+            elif _is_free_time(nxt):                     # or starts earlier
+                # The day's last free time moves up whole: live, an editor moved it to 21:00,
+                # and stretched back to the market it would have run five hours, to 23:00.
+                last = k + 2 >= len(timed)
+                out.append(i)
+                out.append({**nxt, "time": audit._hhmm(end), "_was": nxt,
+                            "duration_min": audit._duration_of(nxt) + (0 if last else gap)})
+            else:
+                out += [i, {"time": audit._hhmm(end), "name": "Free time",
+                            "venue": _day_town(day, prof), "venue_from": "",
+                            "duration_min": gap, "cost_eur": 0,
+                            "note": "Unplanned time to rest, wander or linger over a coffee."}]
+        days.append(dict(day, items=[{k: v for k, v in i.items() if k != "_was"} for i in out]))
+    return {**plan, "days": days}
+
+
+def _settle_timing(before, edited, prof, hours=None):
+    """An edit about timing only, held to it: each day keeps its activities
+    (_same_activities), each as near where it was as its own rules allow (_keep_in_place),
+    and a gap that leaves is free time (_fill_gaps)."""
+    return _fill_gaps(before, _keep_in_place(before, _same_activities(before, edited), prof,
+                                             hours), prof)
+
+
+def _no_worse_days(before, after, prof, hours=None):
+    """`after`, with any day it gives a defect `before` did not have as it was in `before`.
+    Live, a second editor pass asked to fix six days added overlaps to two of them; trading
+    an activity at the wrong time for two that overlap is no fix either."""
+    def of_day(plan, n):
+        return {d for d in _hard_defects(plan, prof, hours) if re.match(rf"Day {n}\b", d)}
+    old = {d.get("day"): d for d in before.get("days", [])}
+    days = [old[d.get("day")] if d.get("day") in old and d != old[d.get("day")]
+            and not of_day(after, d.get("day")) <= of_day(before, d.get("day")) else d
+            for d in after.get("days", [])]
+    out = {**after, "days": days}
+    out["total_cost_eur"] = sum(int(i.get("cost_eur") or 0) for d in days
+                                for i in d.get("items", []))
+    return out
+
+
+def _changed_days(before, after):
+    """The numbers of the days `after` has differently from `before`."""
+    old = {d.get("day"): d for d in before.get("days", [])}
+    return [d.get("day") for d in after.get("days", []) if old.get(d.get("day")) != d]
 
 
 def _missing_requests(plan, prof):
@@ -1030,25 +1522,49 @@ def _asked_for(item, prof):
                      if audit.serves_request(item, r, towns))
 
 
+def _is_event(item):
+    """Whether an item is a seasonal market or fair (audit.venue_hours_apply)."""
+    return bool(audit._SEASONAL_EVENT.search(item.get("name") or ""))
+
+
+def _same_site(a, b, plan, prof, town="", title_a=""):
+    """Whether two venues hold one seasonal market: they are one place, or their local names
+    differ only in the kind of place. Live, "Christmas Market at Basilica Square" (Szent
+    István tér) on day 2 and "Christmas Market at St. Stephen's Basilica" (Szent
+    István-bazilika) on day 4 were one market, on the square before the church."""
+    if _one_place(a, b, plan, prof, town):
+        return True
+    names, towns = plan.get("local_names"), places.town_words(prof.get("destination"), town)
+    words_a = places.describe(title_a or _title_of(a, names), towns)[0]
+    words_b = places.describe(_title_of(b, names), towns)[0]
+    return bool(words_a) and sorted(words_a) == sorted(words_b)
+
+
 def _repeats(plan, prof):
     """[(day, item, (venue, day number))]: each main stop an earlier day already has, with
-    that earlier stop. One entry per day and place."""
-    seen = []               # (venue, day, what they asked for that it is) of earlier days
+    that earlier stop. One entry per day and place. A seasonal market is held at a site: in
+    one town, the market at a church and the one on its square are the same (_same_site)."""
+    seen = []               # (venue, day, what they asked for, an event, town) of earlier days
     out = []
     for day in plan.get("days", []):
         town = _day_town(day, prof)
+        where = _plain(town.split(",")[0])
         this_day = []
         for item in day.get("items", []):
             if not _is_main_stop(item, prof, town) or _base_or_journey(item):
                 continue
-            venue, asked = item["venue"], _asked_for(item, prof)
+            venue, asked, event = item["venue"], _asked_for(item, prof), _is_event(item)
+
+            def same(v, e, t, venue=venue, event=event, town=town, where=where):
+                # Only in one town: "Fő tér" is the main square of Óbuda and of Szentendre.
+                return t == where and (_one_place(venue, v, plan, prof, town) or (
+                    event and e and _same_site(venue, v, plan, prof, town)))
             # The Christmas market at the basilica is not a second visit to the basilica.
-            earlier = next(((v, n) for v, n, a in seen
-                            if a == asked and _one_place(venue, v, plan, prof, town)), None)
-            if earlier is not None and not any(_one_place(venue, v, plan, prof, town)
-                                               for v, _, _ in this_day):
+            earlier = next(((v, n) for v, n, a, e, t in seen if a == asked and same(v, e, t)),
+                           None)
+            if earlier is not None and not any(same(v, e, t) for v, _, _, e, t in this_day):
                 out.append((day, item, earlier))
-            this_day.append((venue, day.get("day"), asked))
+            this_day.append((venue, day.get("day"), asked, event, where))
         seen.extend(this_day)
     return out
 
@@ -1075,14 +1591,17 @@ _REPEAT_ROUNDS = 2
 _REPEAT_RESERVE_SECONDS = 45
 
 
-def _already_in_plan(venue, plan, prof, town="", skip=None, title=""):
+def _already_in_plan(venue, plan, prof, town="", skip=None, title="", event=False):
     """Where the itinerary already has `venue`, e.g. "day 3 (House of Terror Museum)", or ''.
 
     Every item of every day counts, `skip` (the one being replaced) aside: its venue, and any
     place its label or note names — "Visit Matthias Church and Fisherman's Bastion" is a
-    visit to both.
+    visit to both. For a seasonal market (`event`), a market elsewhere in the town at the same
+    site counts too (_same_site): live, the repeated market on Szent István tér was replaced
+    by "Christmas Market at St. Stephen's Basilica", the same market.
     """
     towns, names = places.town_words(prof.get("destination"), town), plan.get("local_names")
+    where = _plain(town.split(",")[0])
     for day in plan.get("days", []):
         for item in day.get("items", []):
             if item is skip:
@@ -1091,7 +1610,10 @@ def _already_in_plan(venue, plan, prof, town="", skip=None, title=""):
             if item.get("venue") and (
                     _one_place(venue, item["venue"], plan, prof, town)
                     or (places.same_title(title, _title_of(item["venue"], names), towns)
-                        and places.may_be_one(venue, item["venue"], towns))) \
+                        and places.may_be_one(venue, item["venue"], towns))
+                    or (event and _is_event(item)
+                        and _plain(_day_town(day, prof).split(",")[0]) == where
+                        and _same_site(venue, item["venue"], plan, prof, town, title))) \
                     or places.names_stop(venue, text, towns):
                 return f"day {day.get('day')} ({item.get('venue') or item.get('name')})"
     return ""
@@ -1239,8 +1761,8 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
         new = one["days"][0]["items"][0]
         new["venue"] = venue = _held_at(new["venue"], prof)
         title = schemas.clean_text(schemas.as_obj(raw).get("local_title"))
-        where = (_already_in_plan(venue, plan, prof, town, skip=item, title=title)
-                 if venue else "")
+        where = (_already_in_plan(venue, plan, prof, town, skip=item, title=title,
+                                  event=_is_event(new)) if venue else "")
         if not _is_main_stop(new, prof, town) or _base_or_journey(new):
             refused[venue or new["name"]] = "not one place to visit"
         elif new["name"] and not _label_fits(new["name"], venue,
@@ -1263,7 +1785,8 @@ def _accepted_replacement(options, plan, prof, day, item, avoid, refused):
         if not place:
             refused[venue] = "not confirmed on the map"
             continue
-        where = _already_in_plan(place["name"], plan, prof, town, skip=item)
+        where = _already_in_plan(place["name"], plan, prof, town, skip=item,
+                                 event=_is_event(new))
         if where:
             refused[venue] = f"already on {where}, under another name"
             continue
@@ -1435,6 +1958,8 @@ def _move_closed_stops(plan, prof, hours_seen, notes=None):
     def spans(item, day):
         spec = lookup.get((item.get("venue") or "").strip().lower())
         date = on.get(day.get("day"))
+        if not audit.venue_hours_apply(item):
+            return None                # a Christmas market is not open the church's hours
         return audit.hours_on(spec, date.weekday(), date) if spec and date else None
 
     def fits(item, day, start):
@@ -2571,28 +3096,85 @@ def _apply_patch(plan, patch):
         out["opening_hours"] = base["opening_hours"]
     if base.get("local_names"):
         out["local_names"] = base["local_names"]
+    # When the traveller asked for things to happen: every day is checked against it after
+    # each edit, whichever days the edit touched. The caller replaces it when the edit says
+    # something new about timing (_revise).
+    for key in ("time_rules", "sunset"):
+        if base.get(key):
+            out[key] = base[key]
     # A stop the planner could not confirm is no more confirmed for having been edited
     # around. Recomputed by venue on the changed days, whatever the editor copied.
     return _carry_unconfirmed(base, out, days=set(changed)), sorted(changed)
 
 
-def _edit_plan(prof, plan, conversation, steps, run_id=None):
+# The editor returns each changed day whole, so a change to the whole trip writes all of it.
+# At 1100 a two-day edit was cut off mid-object, and at 2400 live a seven-day one, on a plan
+# of six or seven activities a day (about 9,500 characters). A ceiling, not a target: an edit
+# to one day still writes, and is billed for, one day.
+_EDIT_MAX_TOKENS = 4000
+_DECODER = json.JSONDecoder()
+
+
+def _salvaged_edit(raw):
+    """What an editor reply cut off part way still holds: its rules, whether it is about
+    timing only, and every day it finished writing. None when it holds none of those.
+
+    The rules come before the days in the reply, so they survive the cut; the day it was
+    cut off in is left as it was, and the rules are then held to on it like on any other."""
+    text = str(raw or "")
+    out = {}
+    for key in ("thought", "rules", "only_times"):
+        m = re.search(rf'"{key}"\s*:\s*', text)
+        if m:
+            try:
+                out[key] = _DECODER.raw_decode(text, m.end())[0]
+            except ValueError:
+                pass
+    days, m = [], re.search(r'"days"\s*:\s*\[', text)
+    at = m.end() if m else len(text)
+    while True:
+        while at < len(text) and text[at] in " \r\n\t,":
+            at += 1
+        if at >= len(text) or text[at] != "{":
+            break
+        try:
+            day, at = _DECODER.raw_decode(text, at)
+        except ValueError:
+            break
+        days.append(day)
+    if days:
+        out["days"] = days
+    return out if days or out.get("rules") else None
+
+
+def _edit_plan(prof, plan, conversation, steps, run_id=None, sunsets=None, problems=None,
+               only_days=None):
     """Revise an existing itinerary in one call, instead of re-running the whole planner.
 
     The model returns ONLY the days it changes. That keeps the completion small, removes
     any chance of a 35-item plan being silently truncated on the way back, and guarantees
     untouched days are preserved exactly rather than approximately.
+
+    It also returns the request's wishes about timing as rules ("lunch" not before 13:00),
+    which code then checks on every day (_revise), and what it left undone and why. With
+    `problems` it is asked to fix just those activities: the second pass of an edit, or a
+    "continue"; `only_days` then keeps what it returns for other days out. Returns (plan,
+    changed days, summary, {"rules", "only_times", "unresolved"}).
     """
     usage.set_module("Plan Editor")
     sys = (
         "You are the Plan Editor. You are given an existing trip itinerary as JSON and the "
         "traveller's requested change. Apply ONLY that change.\n"
-        'Return ONLY JSON: {"thought":"...","days":[{"day":2,"title":"...","town":"...",'
+        'Return ONLY JSON, in this order: {"thought":"...",'
+        '"rules":[{"what":"lunch","not_before":"13:00","not_after":"","preferred":false},'
+        '{"what":"river cruise","not_before":"sunset","not_after":"","preferred":true}],'
+        '"only_times":true,"days":[{"day":2,"title":"...","town":"...",'
         '"items":['
         '{"time":"09:00","name":"...","venue":"...","venue_from":"","duration_min":90,'
         '"cost_eur":0,"note":"..."}]}],'
         '"summary":"one line describing what you changed",'
-        '"tips":[{"id":0,"verdict":"keep"}]}\n'
+        '"tips":[{"id":0,"verdict":"keep"}],'
+        '"unresolved":[{"day":4,"name":"...","reason":"..."}]}\n'
         "RULES:\n"
         "- Include ONLY the days you are changing. Days you omit are kept exactly as they are.\n"
         "- Return each changed day COMPLETE, with all of its items — not just the edited item.\n"
@@ -2609,45 +3191,151 @@ def _edit_plan(prof, plan, conversation, steps, run_id=None):
         '- "tips": one entry per listed travel tip (an empty list when none are listed). '
         'verdict "keep" if it still holds for the itinerary you return, "drop" if your change '
         'made it irrelevant or untrue, "rewrite" with the corrected "text" if only part of it '
-        "no longer holds."
+        "no longer holds.\n"
+        "- A change for the whole trip (\"lunch no earlier than 1 PM\") applies to every day: "
+        "check each day, the last ones too, and return every day that needs it.\n"
+        "- Leave an activity that already meets the request at its time, unless another "
+        "change forces it to move. \"No earlier than 13:00\" includes 13:00.\n"
+        "- A change about the time of day moves activities within their own day: do not add, "
+        "drop, swap or copy them to other days for it.\n"
+        "- Each timing wish moves only what it names: a time asked for markets never moves "
+        "lunch. Move an activity only as far as its own wish needs (lunch at 12:00 asked to be "
+        "no earlier than 13:00 goes to 13:00, not later).\n"
+        "- opening_hours are for going inside a building; a Christmas market or fair held "
+        "outside it keeps its own hours.\n"
+        '- "rules": each wish in the change about WHEN something starts. "what" names it as '
+        'the itinerary does ("lunch", "Christmas market"); "not_before"/"not_after" are '
+        '"HH:MM", or "sunset" when they say sunset or dark (not its time); "preferred" true '
+        'when they hedge ("if possible", "I\'d '
+        'suggest"); "days" only if it is for some days. A rule with both times empty lifts '
+        "one in time_rules. [] when the change says nothing about timing.\n"
+        '- "only_times": true when the change asks for nothing beyond those rules.\n'
+        '- "unresolved": each activity the change concerns that you left as it was, and why.'
     )
     destination = prof.get("destination", "")
     linked = [{"id": i, "tip": t} for i, t in enumerate(_advice(plan))
               if _tip_links(t, plan, destination)]
-    itinerary = {k: v for k, v in plan.items() if k != "advice"}
+    itinerary = {k: v for k, v in plan.items() if k not in ("advice", "sunset")}
+    sun = _sunset_line(prof, sunsets)
+    todo = ("\n\nThese activities do not yet meet what the traveller asked for. Fix each one, "
+            "changing only what it needs and what that pushes aside; leave every other "
+            "activity where it is:\n" + "\n".join(f"- {p}" for p in problems)) if problems else ""
+    said = (("\n\nConversation (what they asked for is in their messages):\n" if problems
+             else "\n\nConversation (the requested change is the LAST user message):\n")
+            + conversation) if conversation else ""
     user = ("Traveller profile:\n" + json.dumps(schemas.compact_profile(prof), ensure_ascii=False) +
             "\n\nCurrent itinerary:\n" + json.dumps(itinerary, ensure_ascii=False) +
+            (f"\n\nSunset: {sun}." if sun else "") +
             ("\n\nTravel tips shown with this itinerary that mention its activities:\n"
              + json.dumps(linked, ensure_ascii=False)
              + '\nReturn "tips" with a verdict for each of these ids, judged against the '
-               "itinerary after your change." if linked else "") +
-            "\n\nConversation (the requested change is the LAST user message):\n" + conversation)
+               "itinerary after your change." if linked else "") + todo + said)
     msgs = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
 
-    # The editor must return each changed day COMPLETE, so the completion has to fit every
-    # item of every day it touches. At 1100 a two-day edit ("make days 2 and 3 lighter")
-    # truncated mid-object: unparseable, one repair retry, then an empty patch — which the
-    # caller reports to the traveller as "I could not apply that change" for a change that
-    # was perfectly applicable. This is a ceiling, not a target; a one-day edit still emits
-    # a small completion and is billed for what it writes.
-    turn = schemas.as_obj(_chat_json(msgs, temperature=0.3, max_tokens=2400))
+    # A reply cut off at the ceiling (_EDIT_MAX_TOKENS) keeps what it finished
+    # (_salvaged_edit), rather than becoming "I could not apply that change".
+    turn = schemas.as_obj(_chat_json(msgs, temperature=0.3, max_tokens=_EDIT_MAX_TOKENS,
+                                     salvage=_salvaged_edit))
+    if only_days is not None:
+        # Asked to fix days 4 and 5, live it returned all seven, rewritten.
+        turn = {**turn, "days": [d for d in schemas._as_list(turn.get("days"))
+                                 if schemas._as_int(schemas.as_obj(d).get("day"), 0) in only_days]}
     new_plan, changed = _apply_patch(plan, turn)
     summary = schemas._as_str(turn.get("summary"))
     tip_log = []
     if changed:
         new_plan, tip_log = _revise_advice(plan, new_plan, changed, turn.get("tips"),
                                            destination)
+    info = {"rules": schemas.time_rules(turn.get("rules"), keep_empty=True),
+            "only_times": turn.get("only_times") is True, "unresolved": []}
+    for raw in schemas._as_list(turn.get("unresolved")):
+        entry = schemas.as_obj(raw)
+        day, reason = schemas._as_int(entry.get("day"), 0), schemas.clean_text(entry.get("reason"))
+        if day > 0 and reason:
+            info["unresolved"].append({"day": day, "name": schemas.clean_text(entry.get("name")),
+                                       "reason": reason})
 
     _trace(steps, "Plan Editor",
            {"profile": schemas.compact_profile(prof), "current_itinerary": itinerary,
-            "travel_tips": linked, "conversation": conversation},
+            "sunset": sun, "travel_tips": linked, "to_fix": problems or [],
+            "conversation": conversation},
            {"thought": turn.get("thought"), "changed_days": changed, "summary": summary,
-            "new_total_eur": new_plan.get("total_cost_eur"), "tips": tip_log})
+            "new_total_eur": new_plan.get("total_cost_eur"), "tips": tip_log, **info})
     obs.log("plan_edited", run_id=run_id, changed_days=changed,
-            cost_eur=new_plan.get("total_cost_eur"),
+            cost_eur=new_plan.get("total_cost_eur"), to_fix=len(problems or []),
+            rules=len(info["rules"]),
             tips={o: sum(1 for t in tip_log if t["outcome"] == o)
                   for o in ("kept", "dropped", "rewritten")})
-    return new_plan, changed, summary
+    return new_plan, changed, summary, info
+
+
+# Seconds an edit's second pass needs: one editor call, as long as the first.
+_EDIT_PASS_SECONDS = 20
+
+
+# An editor's "reason" that only restates what was asked: live, "Needs to be moved to 13:00
+# or later to meet lunch timing rule". The open issue already says that.
+_RESTATED = re.compile(r"^\s*(?:it\s+)?(?:needs?|must|should|has to|to be)\b|\brule\b",
+                       re.IGNORECASE)
+
+
+def _days_named(problems, plan):
+    """The days a list of defects is about: "Day 4: ..." is day 4; one about the departure is
+    the last day's. None when it names none, so nothing is held back."""
+    days = {int(m.group(1)) for m in (re.match(r"\s*Day (\d+)\b", p) for p in problems) if m}
+    last = audit._last_day(plan.get("days") or [])
+    if last and any(p.startswith(("The last day ", "Only ")) for p in problems):
+        days.add(last.get("day"))
+    return days or None
+
+
+def _revise(prof, prior, conversation, steps, run_id=None, deadline=None):
+    """Apply an edit, then check it on every day, whichever days the editor returned.
+
+    Live, asked for lunch no earlier than 13:00 and the Christmas markets after sunset, the
+    editor changed days 1 and 2 and left day 4's market at 09:30 and day 5's lunch at 12:00;
+    in other runs it changed one day, or moved a lunch to 16:30 to make room for a market at
+    13:00. So:
+      * the request's timing wishes become rules on the plan, checked on every day;
+      * when it asked for nothing else, each day keeps its activities (_same_activities),
+        and those that already met it go back where they were (_keep_in_place);
+      * what still breaks a rule, or is a defect the edit made, goes back to the editor once
+        by name, day and time, and only those days may change;
+      * what is left is shown and saved as an open issue that "continue" works on; what its
+        day cannot fit — a flight leaves first, a place is shut by then — is said with why.
+    Returns (plan, changed day numbers, summary, lines for the traveller, rules given).
+    """
+    hours = prior.get("opening_hours")
+    sunsets = _trip_sunsets(prof) or _plan_sunsets(prior)
+    plan, _, summary, info = _edit_plan(prof, prior, conversation, steps, run_id,
+                                        sunsets=sunsets)
+    rules = _merge_rules(prior.get("time_rules"), info["rules"])
+    plan = _with_rules(plan, rules, sunsets)
+    keep = info["only_times"] and bool(info["rules"])
+
+    def settle(edited):
+        return _settle_timing(prior, edited, prof, hours) if keep else edited
+    plan = settle(plan)
+    unresolved = info["unresolved"]
+    before = set(_computed_defects(prior, prof, hours))
+    timing = _rule_findings(plan, prof, hours)[0]
+    problems = timing + [d for d in _computed_defects(plan, prof, hours)
+                         if d not in before and d not in timing]
+    if problems and not _expired(deadline, _EDIT_PASS_SECONDS):
+        second, changed, _, again = _edit_plan(prof, plan, conversation, steps, run_id,
+                                               sunsets=sunsets, problems=problems,
+                                               only_days=_days_named(problems, plan))
+        if changed:
+            plan = _no_worse_days(plan, settle(second), prof, hours)
+        unresolved = again["unresolved"] or unresolved
+    open_, impossible = _rule_findings(plan, prof, hours)
+    still = {int(m.group(1)) for m in (re.match(r"Day (\d+):", x) for x in open_) if m}
+    lines = impossible + [f"Day {u['day']}: {u['name'] + ' — ' if u['name'] else ''}"
+                          f"{u['reason'].rstrip('.')}." for u in unresolved
+                          if u["day"] in still and not _RESTATED.search(u["reason"])]
+    obs.log("edit_checked", run_id=run_id, rules=rules, problems=problems, open=open_,
+            impossible=impossible)
+    return plan, _changed_days(prior, plan), summary, lines, info["rules"]
 
 
 # ---------- Travel tips across an edit ----------
@@ -3513,7 +4201,11 @@ def _deliver(prof, plan, steps, run_id, deadline, warnings, notes=None, coords=N
                          resumable=bool(plan.get("open_issues")))
 
 
-def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
+# An open issue saying an activity starts when the traveller asked it not to (audit).
+_TIMING_ISSUE = re.compile(r"^Day \d+: '.+' starts at \d{1,2}:\d{2}.*, but you asked for ")
+
+
+def _resume_fix(prof, plan, outstanding, steps, run_id, deadline, conversation=""):
     """Work through defects an earlier turn delivered but never resolved.
 
     A plan can ship with a caveat listing what the critic found and nothing corrected — the
@@ -3528,6 +4220,10 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     A repeated stop is settled first, at its own slot (_replace_repeats), and a saved warning
     the plan no longer earns is dropped (_still_true). When that leaves nothing outstanding
     the plan is not rewritten or reviewed again: every other item stays exactly as it was.
+
+    An activity at a time the traveller asked it not to be is next: the editor is given each
+    one by name, day and time, and what already kept to the request stays where it was
+    (_keep_in_place). Re-planning the trip for a lunch at 12:00 would move everything else.
 
     Returns (plan, response).
     """
@@ -3550,6 +4246,18 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     plan = _replace_repeats(plan, prof, steps, lookups, hours, notes=extra, run_id=run_id,
                             deadline=deadline)
     outstanding = _still_true(outstanding, plan, prof)
+    timing = _rule_findings(plan, prof, hours)[0]
+    if timing and not _expired(deadline, _EDIT_PASS_SECONDS):
+        edited, changed, _, info = _edit_plan(prof, plan, conversation, steps, run_id,
+                                              sunsets=_plan_sunsets(plan), problems=timing,
+                                              only_days=_days_named(timing, plan))
+        if changed:
+            plan = _no_worse_days(plan, _settle_timing(plan, edited, prof, hours), prof, hours)
+        extra.extend(f"Day {u['day']}: {u['reason'].rstrip('.')}." for u in info["unresolved"]
+                     if any(t.startswith(f"Day {u['day']}:")
+                            for t in _rule_findings(plan, prof, hours)[0]))
+    # What is still wrong with the timing is found again below with the other computed checks.
+    outstanding = [i for i in outstanding if not _TIMING_ISSUE.match(i)]
     rewrite = bool(outstanding)
     obs.log("resume_plan", run_id=run_id, outstanding=outstanding, rewrite=rewrite)
     try:
@@ -3577,6 +4285,9 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
             fixed["day_trip"] = plan["day_trip"]
         if plan.get("local_names"):
             fixed["local_names"] = {**(fixed.get("local_names") or {}), **plan["local_names"]}
+        for key in ("time_rules", "sunset"):   # a re-plan is held to them as an edit is
+            if plan.get(key):
+                fixed[key] = plan[key]
         _absorb_day_trip(fixed, prof)          # that day's stops are looked up around its town
         _check_places(fixed, prof, lookups, evidence, hours, {}, run_id, deadline)
         fixed = _move_closed_stops(fixed, prof, hours, extra)
@@ -3636,8 +4347,10 @@ def _resume_fix(prof, plan, outstanding, steps, run_id, deadline):
     # no review (out of time, or it failed) the tips already saved still stand.
     if notes:
         fixed["advice"] = list(dict.fromkeys(notes))
+    # Timing asked for that a day cannot fit is said, with why; it is not an open issue.
     response = _deliver(prof, fixed, steps, run_id, deadline, warnings,
-                        list(notes) + _current_notes(extra, fixed),
+                        list(notes) + _current_notes(extra, fixed)
+                        + _rule_findings(fixed, prof, hours)[1],
                         coords=_safe_geocode(prof.get("destination", "")))
     return fixed, response
 
@@ -3725,6 +4438,13 @@ def _run_turn(user_prompt, steps, state=None):
     # then, which, given no request, made one up: live, it turned a day into a trip to
     # Szentendre nobody had asked for. A "validate" is still left to intake to route.
     resuming = _resume_phrase(conversation) if prior_plan else ""
+    # A plan with open issues was shown with "Reply continue and I will work through these";
+    # a bare "yes" or "go ahead" to that is a continue. Not while a new trip awaits
+    # confirmation, where "yes" confirms it.
+    if not resuming and prior_plan and _open_issues(prior_plan) \
+            and not _awaiting_confirmation(conversation) \
+            and _is_affirmative(_latest_user_message(conversation) or conversation):
+        resuming = "resume"
     if resuming:
         base = prior_profile or prof
         outstanding = [i for i in (prior_plan.get("open_issues") or []) if i]
@@ -3732,7 +4452,8 @@ def _run_turn(user_prompt, steps, state=None):
             _trace(steps, "Conversational Intake", {"conversation": conversation},
                    {"stage": "resume", "open_issues": outstanding})
             obs.log("intake_resume", run_id=run_id, outstanding=len(outstanding))
-            plan, response = _resume_fix(base, prior_plan, outstanding, steps, run_id, deadline)
+            plan, response = _resume_fix(base, prior_plan, outstanding, steps, run_id, deadline,
+                                         conversation)
             obs.log("run_end", run_id=run_id, branch="resume", steps=len(steps))
             return {"response": response, "steps": steps,
                     "state": {"profile": base, "plan": plan}, "branch": "resume"}
@@ -3773,17 +4494,25 @@ def _run_turn(user_prompt, steps, state=None):
                     "steps": steps, "state": {"profile": base, "plan": prior_plan},
                     "branch": "revise"}
 
-        new_plan, changed, summary = _edit_plan(base, prior_plan, conversation, steps, run_id)
+        new_plan, changed, summary, lines, rules = _revise(base, prior_plan, conversation,
+                                                           steps, run_id, deadline)
         lead = None
-        if not changed:
+        # Recomputed whether or not a day changed: the timing asked for is saved with the
+        # plan either way, so what it still finds is shown and "continue" can work on it.
+        new_plan = _reverify_open_issues(prior_plan, new_plan, base)
+        if changed:
+            lead = _changed_days_line(changed, len(new_plan.get("days", [])))
+        elif rules and not _rule_findings(new_plan, base)[0]:
+            lead = ("**Nothing was changed.**" if lines else
+                    "**Nothing needed to change:** every day already does what you asked.")
+        else:
             warnings.append("I could not apply that change"
                             + (f" — {summary}" if summary else ", so the plan is unchanged."))
-            new_plan = prior_plan
-        else:
-            new_plan = _reverify_open_issues(prior_plan, new_plan, base)
-            lead = _changed_days_line(changed, len(new_plan.get("days", [])))
+        if lines:
+            lead = ((lead + "\n\n") if lead else "") + "\n".join(f"- {x}" for x in lines)
         # No critic pass here: a revision is a bounded, user-requested edit and the
-        # deterministic budget guard below still runs. That keeps this branch at 2 calls.
+        # deterministic budget guard below still runs. Code checks it on every day, and a
+        # second editor call is made only for what that finds (_revise).
         response = _deliver(base, new_plan, steps, run_id, deadline, warnings,
                             coords=_safe_geocode(base.get('destination', '')), lead=lead)
         obs.log("run_end", run_id=run_id, branch="revise", changed_days=changed,

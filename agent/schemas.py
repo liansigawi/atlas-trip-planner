@@ -476,6 +476,15 @@ def validate_draft_plan(obj):
     names = _local_names(o.get("local_names"))
     if names:
         out["local_names"] = names
+    # When the traveller asked for things to start ("lunch no earlier than 13:00"), and the
+    # sunset on each day when a rule names it: kept so every later edit and "continue" checks
+    # every day against them (audit.time_rule_findings).
+    rules = time_rules(o.get("time_rules"))
+    if rules:
+        out["time_rules"] = rules
+        sunsets = _sunset_times(o.get("sunset"))
+        if sunsets:
+            out["sunset"] = sunsets
     # Requested days the itinerary has no plan for. Kept so a stored plan still says it is
     # partial when it is shown again.
     missing = sorted({n for n in (_as_int(x, 0) for x in _as_list(o.get("missing_days")))
@@ -540,6 +549,61 @@ def _local_names(value):
         venue, title = clean_venue(venue), clean_text(title)
         if venue and title:
             out[venue] = title
+    return out
+
+
+_RULE_CLOCK = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?\s*m?\.?\s*$", re.IGNORECASE)
+_RULE_SUNSET = re.compile(r"\b(?:sunset|dusk|dark|nightfall)\b", re.IGNORECASE)
+_MAX_TIME_RULES = 8
+
+
+def _rule_time(value):
+    """"13:00", "1:00 PM", "1pm" -> "13:00"; anything about sunset -> "sunset"; else ""."""
+    text = _as_str(value)
+    if _RULE_SUNSET.search(text):
+        return "sunset"
+    m = _RULE_CLOCK.match(text)
+    if not m:
+        return ""
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if half:
+        if not 1 <= hour <= 12:
+            return ""
+        hour = hour % 12 + (12 if half == "p" else 0)
+    elif m.group(2) is None:
+        return ""                      # a bare "1" is not a time of day
+    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else ""
+
+
+def time_rules(value, keep_empty=False):
+    """The traveller's wishes about when things start, cleaned: [{"what", "not_before",
+    "not_after", "preferred", "days"}]. A rule with no limit is dropped, or kept with
+    `keep_empty` — an editor returns one to lift an earlier rule."""
+    out = []
+    for raw in _as_list(value):
+        r = as_obj(raw)
+        what = clean_text(r.get("what"))[:60].strip()
+        if not re.search(r"[^\W\d_]", what):
+            continue
+        rule = {"what": what, "not_before": _rule_time(r.get("not_before")),
+                "not_after": _rule_time(r.get("not_after")),
+                "preferred": r.get("preferred") is True
+                or _as_str(r.get("preferred")).lower() == "true"}
+        days = sorted({n for n in (_as_int(x, 0) for x in _as_list(r.get("days"))) if n > 0})
+        if days:
+            rule["days"] = days
+        if rule["not_before"] or rule["not_after"] or keep_empty:
+            out.append(rule)
+    return out[:_MAX_TIME_RULES]
+
+
+def _sunset_times(value):
+    """{"1": "15:54", ...}: the sunset on each day of the trip, as saved with its rules."""
+    out = {}
+    for day, clock in as_obj(value).items():
+        n, text = _as_int(day, 0), _as_str(clock)
+        if n > 0 and re.fullmatch(r"\d{2}:\d{2}", text):
+            out[str(n)] = text
     return out
 
 

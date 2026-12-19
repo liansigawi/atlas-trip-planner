@@ -108,8 +108,10 @@ def _geocode(place):
     hit = _pick_hit(data.get("results") or [], qualifier)
     if not hit:
         return None
+    # The timezone puts the sunset on the local clock (dates.sunset).
     return {"lat": hit["latitude"], "lon": hit["longitude"],
-            "name": hit["name"], "country": hit.get("country", "")}
+            "name": hit["name"], "country": hit.get("country", ""),
+            "timezone": hit.get("timezone") or ""}
 
 
 def geocode_place(place):

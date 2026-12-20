@@ -32,7 +32,11 @@ def test_branch_C_confirmed_runs_planner(patched_agent, scripted_chat):
     out = patched_agent.module.run_agent(
         "User: 2 days in Kyoto, couple, mid-range, temples\nAgent: ...confirm?\nUser: yes")
     mods = [s["module"] for s in out["steps"]]
-    assert "ReAct Planner" in mods and "Output Formatter" in mods
+    assert "ReAct Planner" in mods
+    # The itinerary is rendered in code from the plan, so it is not a model call and not a
+    # step — but it is still delivered.
+    assert "Output Formatter" not in mods
+    assert "Visit" in out["response"]
     # Steps describe LLM calls only. The intake call is traced under its own name, and the
     # deterministic profiler — which makes no model call — is not a step at all.
     assert mods[0] == "Conversational Intake"
@@ -343,9 +347,12 @@ def test_the_planner_prompt_stays_small(patched_agent):
     from agent import agent as mod
     src = inspect.getsource(mod._plan)
     prompt = src[src.index("sys = ("):src.index('user = "Traveller profile:')]
-    assert len(prompt) < 3200, f"planner prompt is {len(prompt)} chars and calls will be slow"
+    # 3200 -> 3700 when the itinerary began to be rendered in code: the per-item tips the
+    # Output Formatter model used to write must now come from the planner, so the note rule
+    # (about 400 chars) moved into this prompt. That call no longer exists at all.
+    assert len(prompt) < 3700, f"planner prompt is {len(prompt)} chars and calls will be slow"
     # What the audit cannot check must still be instructed.
-    for rule in ("start_time", "lodging", "details", "venue_from", "live prices"):
+    for rule in ("start_time", "lodging", "details", "venue_from", "live prices", "note:"):
         assert rule in prompt, f"dropped a rule nothing else enforces: {rule}"
 
 def test_confirmation_card_shows_every_field_the_traveller_supplied(patched_agent):
@@ -508,22 +515,30 @@ def test_slow_real_tools_cannot_starve_the_plan(patched_agent):
 
 def test_maps_tool_makes_at_most_two_http_calls(monkeypatch):
     """Details were fetched for every hit: four round trips per lookup, ~24s of network for
-    one venue. Only the best match gets a details call now."""
+    one venue. Only a confirmed match gets a details call now, and the town is located once
+    per process rather than once per lookup."""
     from agent import tools
     monkeypatch.setattr(tools, "GEOAPIFY_KEY", "k")
+    monkeypatch.setattr(tools, "_TOWNS", {"prague": {"lat": 50.088, "lon": 14.420,
+                                                      "name": "Prague", "country": "Czechia"}})
     seen = []
+    castle = {"name": "Prague Castle", "place_id": "p1", "lat": 50.0909, "lon": 14.4005,
+              "city": "Prague", "result_type": "amenity", "category": "tourism.sights.castle"}
 
     def fake_get(url, params):
         seen.append(url)
         if "geocode" in url:
-            return {"results": [{"name": "A", "place_id": "p1", "lat": 1, "lon": 1},
-                                {"name": "B", "place_id": "p2", "lat": 2, "lon": 2}]}
+            return {"results": [castle] if params["text"] == "Prague Castle" else []}
         return {"features": [{"properties": {"opening_hours": "Mo-Su 09:00-17:00"}}]}
 
     monkeypatch.setattr(tools, "_http_get", fake_get)
     out = tools.maps_tool(query="Prague Castle", near="Prague")
     assert len(seen) == 2, seen
-    assert out["results"][0]["open_hours"] == "Mo-Su 09:00-17:00"
+    assert out["status"] == "match" and out["place"]["open_hours"] == "Mo-Su 09:00-17:00"
+
+    seen.clear()
+    out = tools.maps_tool(query="Nowhere Hall", near="Prague")
+    assert out["status"] == "no_match" and len(seen) == 1, seen   # no details for no place
 
 
 # --- Deterministic audit is wired into the pipeline -------------------------------------
@@ -585,11 +600,31 @@ def test_forecast_is_handed_to_the_planner(patched_agent):
 def test_opening_hours_are_remembered_from_tool_observations(patched_agent):
     from agent.agent import _remember_hours
     cache = {}
-    _remember_hours(cache, {"results": [{"name": "Prague Castle", "open_hours": "Mo-Su 09:00-17:00"},
-                                        {"name": "Unknown Place", "open_hours": None}]})
+    _remember_hours(cache, {"status": "match", "query": "Prague Castle", "near": "Prague",
+                            "place": {"name": "Prague Castle",
+                                      "open_hours": "Mo-Su 09:00-17:00"}})
+    _remember_hours(cache, {"status": "match", "query": "Unknown Place", "near": "Prague",
+                            "place": {"name": "Unknown Place", "open_hours": None}})
     assert cache == {"Prague Castle": "Mo-Su 09:00-17:00"}   # unknown hours are not stored
     _remember_hours(cache, None)                              # must not raise
-    _remember_hours(None, {"results": []})
+    _remember_hours(None, {"status": "no_match"})
+
+
+def test_only_a_confirmed_match_leaves_hours_or_coordinates_behind(patched_agent):
+    """The planner was handed a New Zealand pub's details for a Budapest market. A no_match
+    carries none, and nothing from one may reach the hours check or the routing pass."""
+    from agent.agent import _remember_hours
+    hours, coords = {}, {}
+    _remember_hours(hours, {"status": "no_match", "query": "Hold Street Market",
+                            "rejected": [{"name": "Market St", "why": "in Napier"}]}, coords)
+    assert hours == {} and coords == {}
+    # A match is kept under the planner's name for the place as well as the map's.
+    _remember_hours(hours, {"status": "match", "query": "Hunyadi Square Market Budapest",
+                            "near": "Budapest",
+                            "place": {"name": "Hunyadi téri vásárcsarnok", "lat": 47.5,
+                                      "lon": 19.06, "open_hours": "Mo-Fr 06:30-18:00"}}, coords)
+    assert hours["Hunyadi Square Market"] == "Mo-Fr 06:30-18:00"
+    assert coords["Hunyadi téri vásárcsarnok"] == (47.5, 19.06)
 
 
 # --- Measured travel times --------------------------------------------------------------
@@ -920,8 +955,9 @@ def test_a_timed_out_finalize_still_returns_the_places_it_found(patched_agent):
         raise TimeoutError("finalize timed out")
 
     def fake_tool(tool, tool_input):
-        return {"ok": True, "results": [{"name": tool_input["query"],
-                                         "lat": 41.9, "lon": 12.5, "open_hours": None}]}
+        return {"ok": True, "status": "match", "query": tool_input["query"],
+                "place": {"name": tool_input["query"], "lat": 41.9, "lon": 12.5,
+                          "open_hours": None}}
 
     with patch.object(mod, "_chat_json", fake_json), \
          patch.object(mod, "run_tool", fake_tool), \
@@ -1112,7 +1148,7 @@ def test_running_out_of_call_budget_does_not_lose_the_itinerary(patched_agent):
         raise CallLimitExceeded("per-run LLM call ceiling reached (12/12)")
 
     with patch.object(mod, "chat", boom):
-        out = mod._format({"destination": "Rome", "days": 1}, plan, [])
+        out = mod._format_llm({"destination": "Rome", "days": 1}, plan, [])
     assert "Colosseum" in out, "the finished plan was lost when the call budget ran out"
 
 
@@ -1151,7 +1187,7 @@ def test_no_formatter_failure_can_lose_a_finished_plan(patched_agent):
             raise failure
 
         with patch.object(mod, "chat", boom):
-            out = mod._format({"destination": "Rome", "days": 1}, plan, [])
+            out = mod._format_llm({"destination": "Rome", "days": 1}, plan, [])
         assert "Colosseum" in out, f"the plan was lost when the formatter hit {failure!r}"
 
 
@@ -1201,8 +1237,9 @@ def test_a_provider_outage_does_not_discard_the_research(patched_agent):
         raise RuntimeError("upstream error")          # a 502 from the provider
 
     def fake_tool(tool, tool_input):
-        return {"ok": True, "results": [{"name": tool_input["query"],
-                                         "lat": 41.9, "lon": 12.5, "open_hours": None}]}
+        return {"ok": True, "status": "match", "query": tool_input["query"],
+                "place": {"name": tool_input["query"], "lat": 41.9, "lon": 12.5,
+                          "open_hours": None}}
 
     with patch.object(mod, "_chat_json", fake_json), \
          patch.object(mod, "run_tool", fake_tool):
@@ -1248,12 +1285,16 @@ def test_a_free_meal_is_put_to_the_critic_as_a_question(patched_agent, scripted_
             "total_cost_eur": 8},
     })
     seen = {}
+    # A one-day trip, as the conversation says: the plan's single day is then complete.
+    one_day = {"profile": {"days": 1, "destination": "Kyoto", "budget": "mid-range",
+                           "group": "couple", "style": "temples"},
+               "confirmed": True, "question": ""}
 
     def _chat(messages, temperature=0.3, json_mode=False, max_tokens=1200):
         sysmsg = messages[0]["content"] if messages else ""
         if "Reflection Layer" in sysmsg:
             seen["prompt"] = messages[1]["content"]
-        return scripted_chat(planner_reply=free_dinner)(
+        return scripted_chat(planner_reply=free_dinner, intake=one_day)(
             messages, temperature=temperature, json_mode=json_mode, max_tokens=max_tokens)
 
     patched_agent.install(_chat)
@@ -1376,7 +1417,7 @@ def test_an_unpriced_plan_does_not_render_as_free(patched_agent):
     as free is a claim about money the run never checked."""
     from agent import agent as mod, audit
     prof = {"days": 2, "destination": "nyc", "group": "solo", "budget": "low"}
-    text = mod._format_fallback(prof, audit.salvage_plan(prof, ["MoMA", "High Line"]))
+    text = mod._render_plan(prof, audit.salvage_plan(prof, ["MoMA", "High Line"]))
     assert "€0" not in text
     assert "price not checked" in text
     assert "Costs were not worked out" in text
@@ -1424,14 +1465,14 @@ def test_a_formatter_that_describes_the_plan_instead_of_writing_it_is_rejected(p
 
     blurb = "Great — your 5-day itinerary is ready. Tell me what to change."
     with patch.object(mod, "chat", lambda *a, **k: blurb):
-        text = mod._format(prof, plan, [], run_id="t")
+        text = mod._format_llm(prof, plan, [], run_id="t")
     assert blurb not in text, "a description of the plan is not the plan"
     assert "Central Park walk" in text, "the deterministic renderer should have taken over"
 
     real = ("# 2-day itinerary\n- **09:00** — Central Park walk\n"
             "- **13:00** — Lunch in Midtown\n")
     with patch.object(mod, "chat", lambda *a, **k: real):
-        assert "Central Park walk" in mod._format(prof, plan, [], run_id="t")
+        assert "Central Park walk" in mod._format_llm(prof, plan, [], run_id="t")
 
 
 def test_the_planner_is_told_when_research_time_is_nearly_gone(patched_agent):

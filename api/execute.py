@@ -106,7 +106,8 @@ class handler(BaseHTTPRequestHandler):
                                     "stopped before completing. Try a shorter trip.")
         except ConfigError as e:
             obs.log("execute_config_error", detail=str(e))
-            self._envelope("error", "Server is not configured correctly (missing LLM credentials).")
+            self._envelope("error", "The LLM provider is not configured correctly. "
+                                    "The server log says which setting is wrong.")
         except AgentError as e:
             # The turn failed part-way: log the underlying cause and return the steps taken
             # so far, so the trace panel shows where it stopped instead of going blank.

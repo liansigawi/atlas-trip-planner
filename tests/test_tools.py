@@ -114,29 +114,33 @@ def test_maps_tool_without_a_key_flags_its_data_as_not_real(monkeypatch):
     assert out["results"][0]["open_hours"] is None      # unknown, not invented
 
 
-def test_maps_tool_reports_unknown_hours_rather_than_guessing(monkeypatch):
+def _prague_lookup(monkeypatch, hit, hours):
+    """maps_tool against one canned Geoapify hit in Prague, with the town already located."""
     from agent import tools
     monkeypatch.setattr(tools, "GEOAPIFY_KEY", "test-key")
-    monkeypatch.setattr(tools, "_geoapify_lookup",
-                        lambda q, near=None: [{"name": "Lokál Dlouhá", "address": "Praha",
-                                               "lat": 50.09, "lon": 14.42,
-                                               "open_hours": None, "website": None}])
+    monkeypatch.setattr(tools, "_TOWNS", {"prague": {"lat": 50.088, "lon": 14.420,
+                                                      "name": "Prague", "country": "Czechia"}})
+    monkeypatch.setattr(tools, "_geoapify_search", lambda text, centre=None: [hit])
+    monkeypatch.setattr(tools, "_place_details", lambda place_id: (hours, None))
+    return tools
+
+
+def test_maps_tool_reports_unknown_hours_rather_than_guessing(monkeypatch):
+    tools = _prague_lookup(monkeypatch, {"name": "Lokál Dlouhá", "formatted": "Praha",
+                                         "lat": 50.09, "lon": 14.42, "city": "Prague",
+                                         "result_type": "amenity"}, None)
     out = tools.maps_tool(query="Lokál Dlouhá", near="Prague")
-    assert out["source"] == "geoapify"
-    assert out["results"][0]["open_hours"] is None
+    assert out["source"] == "geoapify" and out["status"] == "match"
+    assert out["place"]["open_hours"] is None
     assert "unknown" in out["note"].lower()             # the planner is told how to read it
 
 
 def test_maps_tool_passes_through_real_hours(monkeypatch):
-    from agent import tools
-    monkeypatch.setattr(tools, "GEOAPIFY_KEY", "test-key")
-    monkeypatch.setattr(tools, "_geoapify_lookup",
-                        lambda q, near=None: [{"name": "Prague Castle", "address": "Praha",
-                                               "lat": 50.09, "lon": 14.40,
-                                               "open_hours": "Mo-Su 06:00-22:00",
-                                               "website": "https://example.org"}])
+    tools = _prague_lookup(monkeypatch, {"name": "Prague Castle", "formatted": "Praha",
+                                         "lat": 50.09, "lon": 14.40, "city": "Prague",
+                                         "result_type": "amenity"}, "Mo-Su 06:00-22:00")
     out = tools.maps_tool(query="Prague Castle", near="Prague")
-    assert out["results"][0]["open_hours"] == "Mo-Su 06:00-22:00"
+    assert out["place"]["open_hours"] == "Mo-Su 06:00-22:00"
 
 
 def test_geoapify_and_tavily_hosts_are_allowed():

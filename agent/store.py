@@ -34,8 +34,12 @@ def enabled():
 
 
 def _headers(extra=None):
-    h = {"apikey": KEY, "Authorization": f"Bearer {KEY}",
-         "Content-Type": "application/json"}
+    h = {"apikey": KEY, "Content-Type": "application/json"}
+    # Legacy keys (anon, service_role) are JWTs and go in both headers. The newer sb_secret_
+    # and sb_publishable_ keys are not JWTs: sent as a Bearer token they are rejected as an
+    # invalid JWT, and because every call here fails soft, persistence would stop silently.
+    if not KEY.startswith("sb_"):
+        h["Authorization"] = f"Bearer {KEY}"
     if extra:
         h.update(extra)
     return h

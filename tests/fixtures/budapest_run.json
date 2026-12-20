@@ -1,0 +1,227 @@
+{
+ "_about": "Saved state from the live Budapest run on 2026-12-15 (gpt-4.1-mini): the plan as stored after the itinerary turn, and the day 2 replacement the Plan Editor returned for 'make day 2 slower'. Used by tests/test_rendering.py.",
+ "profile": {
+  "days": 3,
+  "when": "April 16–18, 2027",
+  "avoid": [],
+  "group": "My husband and I",
+  "style": "food, local markets, scenic viewpoints",
+  "budget": "mid-range",
+  "details": [
+   "start days after 9 a.m."
+  ],
+  "dietary": [],
+  "lodging": "",
+  "walking": "moderate",
+  "end_time": "",
+  "end_point": "",
+  "priorities": [],
+  "start_time": "",
+  "assumptions": [],
+  "destination": "Budapest",
+  "start_point": "",
+  "budget_basis": "per person",
+  "accessibility": false,
+  "budget_amount_eur": 0
+ },
+ "plan_before_edit": {
+  "days": [
+   {
+    "day": 1,
+    "items": [
+     {
+      "name": "Hold Street Market",
+      "note": "Typical market visit, assumed entrance free, cost is for mid-range lunch (~€8).",
+      "time": "10:00",
+      "venue": "Hold Street Market",
+      "cost_eur": 8,
+      "venue_from": "",
+      "duration_min": 90
+     },
+     {
+      "name": "Lehel Market",
+      "note": "Travel by public transport, included in 72-hour pass. Market visit, free entry.",
+      "time": "12:00",
+      "venue": "Lehel Market",
+      "cost_eur": 0,
+      "venue_from": "Hold Street Market",
+      "duration_min": 90
+     },
+     {
+      "name": "Coffee break at a local café near Lehel Market",
+      "note": "Rest break with coffee and pastry, mid-range price (~€5).",
+      "time": "14:00",
+      "venue": "Lehel Market neighborhood",
+      "cost_eur": 5,
+      "venue_from": "Lehel Market",
+      "duration_min": 60
+     },
+     {
+      "name": "Danube Promenade",
+      "note": "Scenic walk along the river, free.",
+      "time": "15:00",
+      "venue": "Danube Promenade",
+      "cost_eur": 0,
+      "venue_from": "Lehel Market neighborhood",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner in city center",
+      "note": "Mid-range dinner including a glass of wine (~€22).",
+      "time": "19:00",
+      "venue": "Inner City Budapest",
+      "cost_eur": 22,
+      "venue_from": "Danube Promenade",
+      "duration_min": 90
+     }
+    ],
+    "title": "Local Markets and Danube Promenade"
+   },
+   {
+    "day": 2,
+    "items": [
+     {
+      "name": "Fény Street Market",
+      "note": "Mid-range lunch at market (~€8).",
+      "time": "10:00",
+      "venue": "Fény Street Market",
+      "cost_eur": 8,
+      "venue_from": "",
+      "duration_min": 90
+     },
+     {
+      "name": "Gellért Hill and Citadel",
+      "note": "Outdoor scenic viewpoint, free entry.",
+      "time": "13:00",
+      "venue": "Gellért Hill",
+      "cost_eur": 0,
+      "venue_from": "Fény Street Market",
+      "duration_min": 120
+     },
+     {
+      "name": "Coffee break near Gellért Hill",
+      "note": "Rest break with coffee, mid-range price (~€5).",
+      "time": "15:30",
+      "venue": "Gellért Hill neighborhood",
+      "cost_eur": 5,
+      "venue_from": "Gellért Hill",
+      "duration_min": 30
+     },
+     {
+      "name": "Fisherman's Bastion",
+      "note": "Open 9:00-23:00, free entry to terraces.",
+      "time": "16:00",
+      "venue": "Fisherman's Bastion",
+      "cost_eur": 0,
+      "venue_from": "Gellért Hill neighborhood",
+      "duration_min": 90
+     },
+     {
+      "name": "Dinner near Castle District",
+      "note": "Mid-range dinner including a glass of wine (~€25).",
+      "time": "19:00",
+      "venue": "Castle District",
+      "cost_eur": 25,
+      "venue_from": "Fisherman's Bastion",
+      "duration_min": 90
+     }
+    ],
+    "title": "Markets and Scenic Views from Buda"
+   },
+   {
+    "day": 3,
+    "items": [
+     {
+      "name": "Hunyadi Square Market",
+      "note": "Mid-range lunch at market (~€8).",
+      "time": "10:00",
+      "venue": "Hunyadi Square Market",
+      "cost_eur": 8,
+      "venue_from": "",
+      "duration_min": 90
+     },
+     {
+      "name": "Buda Castle and Matthias Church",
+      "note": "Visit castle grounds and Matthias Church, museum entry ~€8 each.",
+      "time": "13:00",
+      "venue": "Buda Castle",
+      "cost_eur": 16,
+      "venue_from": "Hunyadi Square Market",
+      "duration_min": 180
+     },
+     {
+      "name": "Coffee break in Castle District",
+      "note": "Rest break with coffee and light snack, mid-range price (~€5).",
+      "time": "16:00",
+      "venue": "Castle District neighborhood",
+      "cost_eur": 5,
+      "venue_from": "Buda Castle",
+      "duration_min": 60
+     },
+     {
+      "name": "Liberty Bridge and Evening Walk",
+      "note": "Scenic evening walk, free.",
+      "time": "18:00",
+      "venue": "Liberty Bridge",
+      "cost_eur": 0,
+      "venue_from": "Castle District neighborhood",
+      "duration_min": 90
+     }
+    ],
+    "title": "Markets and Castle District Exploration"
+   }
+  ],
+  "open_issues": [
+   "Day 1: 120 min unaccounted between 'Danube Promenade' and 'Dinner in city center' — fill it or say it is free time."
+  ],
+  "total_cost_eur": 102
+ },
+ "day2_patch": {
+  "thought": "make day 2 slower",
+  "summary": "Removed the coffee break and lengthened the market visit.",
+  "days": [
+   {
+    "day": 2,
+    "items": [
+     {
+      "name": "Fény Street Market",
+      "note": "Extended mid-range lunch at market (~€8).",
+      "time": "10:00",
+      "venue": "Fény Street Market",
+      "cost_eur": 8,
+      "venue_from": "",
+      "duration_min": 120
+     },
+     {
+      "name": "Gellért Hill and Citadel",
+      "note": "Outdoor scenic viewpoint, free entry.",
+      "time": "13:30",
+      "venue": "Gellért Hill",
+      "cost_eur": 0,
+      "venue_from": "Fény Street Market",
+      "duration_min": 120
+     },
+     {
+      "name": "Fisherman's Bastion",
+      "note": "Open 9:00-23:00, free entry to terraces.",
+      "time": "16:00",
+      "venue": "Fisherman's Bastion",
+      "cost_eur": 0,
+      "venue_from": "Gellért Hill neighborhood",
+      "duration_min": 90
+     },
+     {
+      "name": "Dinner near Castle District",
+      "note": "Mid-range dinner including a glass of wine (~€25).",
+      "time": "19:00",
+      "venue": "Castle District",
+      "cost_eur": 25,
+      "venue_from": "Fisherman's Bastion",
+      "duration_min": 90
+     }
+    ],
+    "title": "Markets and Scenic Views from Buda"
+   }
+  ]
+ }
+}

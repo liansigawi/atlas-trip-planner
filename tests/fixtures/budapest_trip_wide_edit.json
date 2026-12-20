@@ -1,0 +1,517 @@
+{
+ "_about": "A 7-day Budapest itinerary from a local test on 19 Dec 2026, as saved after the trip-wide edit and one more turn (plan, profile). Only the latest version of a plan is stored, so days 1 and 2 as they were before the edit are rebuilt from the report (days_before_edit): day 1's lunch early and its market before sunset, day 2's lunch at 13:30. Days 3-7 never changed.",
+ "profile": {
+  "days": 7,
+  "when": "December 17 to 23, 2027",
+  "avoid": [],
+  "group": "My husband and I",
+  "style": "food, culture",
+  "budget": "mid-range",
+  "details": [],
+  "dietary": [],
+  "lodging": "",
+  "request": "",
+  "walking": "light",
+  "end_time": "2027-12-23 14:00",
+  "end_point": "Budapest Airport",
+  "end_flight": "",
+  "priorities": [
+   "visit Christmas markets",
+   "enjoy good food",
+   "spend time in cozy cafés"
+  ],
+  "start_time": "2027-12-17 08:00",
+  "assumptions": [
+   "Your flight home is taken to be international, so the plan reaches Budapest Airport by 11:00, 3 h before the 14:00 departure (never less than 2 h 30 min). Tell me if it is domestic."
+  ],
+  "destination": "Budapest",
+  "start_point": "Budapest Airport",
+  "budget_basis": "total",
+  "accessibility": false,
+  "budget_amount_eur": 0
+ },
+ "plan": {
+  "days": [
+   {
+    "day": 1,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Transfer from Budapest Airport to hotel",
+      "note": "Taxi or airport shuttle to central hotel; luggage drop if check-in not available.",
+      "time": "09:00",
+      "venue": "hotel in Budapest city centre",
+      "cost_eur": 25,
+      "venue_from": "Budapest Airport",
+      "duration_min": 45
+     },
+     {
+      "name": "Free time to relax and settle in",
+      "note": "Take it easy after your flight and enjoy some downtime before lunch.",
+      "time": "10:00",
+      "venue": "hotel neighbourhood",
+      "cost_eur": 0,
+      "venue_from": "hotel",
+      "duration_min": 180
+     },
+     {
+      "name": "Lunch",
+      "note": "Enjoy a relaxed lunch with local Hungarian cuisine nearby.",
+      "time": "13:00",
+      "venue": "hotel neighbourhood",
+      "cost_eur": 12,
+      "venue_from": "free time",
+      "duration_min": 90
+     },
+     {
+      "name": "Visit Vörösmarty Square Christmas Market (Christmas market)",
+      "note": "Explore festive stalls, try chimney cake and mulled wine in the magical evening lights.",
+      "time": "16:00",
+      "venue": "Vörösmarty square",
+      "cost_eur": 15,
+      "venue_from": "hotel neighbourhood",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner at a mid-range Hungarian restaurant",
+      "note": "Enjoy traditional Hungarian dishes in a cozy setting.",
+      "time": "18:30",
+      "venue": "city centre",
+      "cost_eur": 20,
+      "venue_from": "",
+      "duration_min": 90
+     }
+    ],
+    "title": "Arrival and Christmas Market Introduction"
+   },
+   {
+    "day": 2,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Visit Hungarian National Museum",
+      "note": "Discover Hungarian history and culture.",
+      "time": "10:00",
+      "venue": "Hungarian National Museum",
+      "cost_eur": 10,
+      "venue_from": "hotel",
+      "duration_min": 90
+     },
+     {
+      "name": "Coffee break at Gerbeaud Café (cozy café)",
+      "note": "Famous historic café with great coffee and pastries.",
+      "time": "12:30",
+      "venue": "Gerbeaud Café",
+      "cost_eur": 6,
+      "venue_from": "Hungarian National Museum",
+      "duration_min": 60
+     },
+     {
+      "name": "Lunch at Central Market Hall (food market)",
+      "note": "Taste lángos and other Hungarian specialties.",
+      "time": "14:00",
+      "venue": "Central Market Hall",
+      "cost_eur": 15,
+      "venue_from": "Gerbeaud Café",
+      "duration_min": 90
+     },
+     {
+      "name": "Free time in the city centre",
+      "note": "Light walking and shopping or relaxing.",
+      "time": "16:00",
+      "venue": "city centre",
+      "cost_eur": 0,
+      "venue_from": "Central Market Hall",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner at a mid-range restaurant",
+      "note": "Enjoy a sit-down dinner with local wines.",
+      "time": "18:30",
+      "venue": "city centre",
+      "cost_eur": 20,
+      "venue_from": "",
+      "duration_min": 90
+     }
+    ],
+    "title": "Culture and Cozy Cafés"
+   },
+   {
+    "day": 3,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Visit Museum of Fine Arts",
+      "note": "Explore Hungarian and European art collections.",
+      "time": "10:00",
+      "venue": "Museum of Fine Arts",
+      "cost_eur": 12,
+      "venue_from": "hotel",
+      "duration_min": 90
+     },
+     {
+      "name": "Lunch in the city centre",
+      "note": "Enjoy Hungarian cuisine at a local restaurant.",
+      "time": "13:00",
+      "venue": "city centre",
+      "cost_eur": 15,
+      "venue_from": "St. Stephen's Basilica",
+      "duration_min": 90
+     },
+     {
+      "name": "Relax at Széchenyi Thermal Bath",
+      "note": "Warm up in one of Budapest's famous thermal baths.",
+      "time": "15:30",
+      "venue": "Széchenyi Thermal Bath",
+      "cost_eur": 20,
+      "venue_from": "city centre",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner at a cozy café-restaurant",
+      "note": "Casual dinner with local flavors.",
+      "time": "18:30",
+      "venue": "city centre",
+      "cost_eur": 20,
+      "venue_from": "Széchenyi Thermal Bath",
+      "duration_min": 90
+     }
+    ],
+    "title": "Basilica Christmas Market and Thermal Baths"
+   },
+   {
+    "day": 4,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Visit St Stephen's Basilica Christmas Market (Christmas market)",
+      "note": "Try festive treats and shop for crafts.",
+      "time": "09:30",
+      "venue": "St. Stephen's Basilica",
+      "cost_eur": 15,
+      "venue_from": "hotel",
+      "duration_min": 120
+     },
+     {
+      "name": "Coffee at New York Café (cozy café)",
+      "note": "Experience one of the most beautiful cafés in the world.",
+      "time": "11:30",
+      "venue": "New York Café",
+      "cost_eur": 6,
+      "venue_from": "Museum of Fine Arts",
+      "duration_min": 60
+     },
+     {
+      "name": "Lunch at a local bistro",
+      "note": "Enjoy seasonal Hungarian dishes.",
+      "time": "13:00",
+      "venue": "city centre",
+      "cost_eur": 15,
+      "venue_from": "New York Café",
+      "duration_min": 90
+     },
+     {
+      "name": "Free time or shopping",
+      "note": "Relax or explore local shops.",
+      "time": "15:00",
+      "venue": "city centre",
+      "cost_eur": 0,
+      "venue_from": "local bistro",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner at a mid-range restaurant",
+      "note": "Dinner with traditional and modern Hungarian cuisine.",
+      "time": "18:30",
+      "venue": "city centre",
+      "cost_eur": 20,
+      "venue_from": "",
+      "duration_min": 90
+     }
+    ],
+    "title": "Art and Cafés"
+   },
+   {
+    "day": 5,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Visit Dohány Street Synagogue",
+      "note": "Explore the largest synagogue in Europe.",
+      "time": "10:00",
+      "venue": "Dohány Street Synagogue",
+      "cost_eur": 12,
+      "venue_from": "hotel",
+      "duration_min": 90
+     },
+     {
+      "name": "Lunch at Karaván Street Food Court (food market)",
+      "note": "Taste a variety of Hungarian street foods.",
+      "time": "12:00",
+      "venue": "Karaván Street Food Court",
+      "cost_eur": 15,
+      "venue_from": "Dohány Street Synagogue",
+      "duration_min": 90
+     },
+     {
+      "name": "Coffee break at a local café",
+      "note": "Relax in a cozy café with a warm atmosphere.",
+      "time": "14:00",
+      "venue": "Jewish Quarter",
+      "cost_eur": 6,
+      "venue_from": "Karaván Street Food Court",
+      "duration_min": 60
+     },
+     {
+      "name": "Free time in Jewish Quarter",
+      "note": "Explore shops and street art.",
+      "time": "16:00",
+      "venue": "Jewish Quarter",
+      "cost_eur": 0,
+      "venue_from": "local café",
+      "duration_min": 120
+     },
+     {
+      "name": "Dinner at a mid-range restaurant",
+      "note": "Enjoy Jewish-Hungarian fusion cuisine.",
+      "time": "19:00",
+      "venue": "Jewish Quarter",
+      "cost_eur": 20,
+      "venue_from": "",
+      "duration_min": 90
+     }
+    ],
+    "title": "Jewish Quarter and Food Experience"
+   },
+   {
+    "day": 6,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Visit Buda Castle and Hungarian National Gallery",
+      "note": "Explore the castle and art collections.",
+      "time": "10:00",
+      "venue": "Buda Castle",
+      "cost_eur": 15,
+      "venue_from": "hotel",
+      "duration_min": 120
+     },
+     {
+      "name": "Lunch in Castle District",
+      "note": "Enjoy lunch with views over the city.",
+      "time": "13:00",
+      "venue": "Castle District",
+      "cost_eur": 15,
+      "venue_from": "Buda Castle",
+      "duration_min": 90
+     },
+     {
+      "name": "Coffee at Ruszwurm Confectionery (cozy café)",
+      "note": "Historic café known for cakes and coffee.",
+      "time": "15:00",
+      "venue": "Ruszwurm Confectionery",
+      "cost_eur": 6,
+      "venue_from": "Castle District",
+      "duration_min": 60
+     },
+     {
+      "name": "Free time or light stroll",
+      "note": "Enjoy the views and atmosphere.",
+      "time": "17:00",
+      "venue": "Castle District",
+      "cost_eur": 0,
+      "venue_from": "Ruszwurm Confectionery",
+      "duration_min": 90
+     },
+     {
+      "name": "Dinner at a mid-range restaurant",
+      "note": "Dinner with traditional Hungarian dishes.",
+      "time": "19:00",
+      "venue": "Castle District",
+      "cost_eur": 20,
+      "venue_from": "",
+      "duration_min": 90
+     }
+    ],
+    "title": "Castle District and Cozy Café"
+   },
+   {
+    "day": 7,
+    "town": "Budapest",
+    "items": [
+     {
+      "name": "Coffee and breakfast at a nearby café",
+      "note": "Enjoy a relaxing breakfast coffee before departure.",
+      "time": "08:00",
+      "venue": "hotel neighbourhood",
+      "cost_eur": 6,
+      "venue_from": "",
+      "duration_min": 60
+     },
+     {
+      "name": "Transfer from hotel to Budapest Airport",
+      "note": "Taxi or airport shuttle to catch international flight by 14:00.",
+      "time": "10:15",
+      "venue": "Budapest Airport",
+      "cost_eur": 25,
+      "venue_from": "hotel in Budapest city centre",
+      "duration_min": 45
+     }
+    ],
+    "title": "Departure Day and Last Coffee"
+   }
+  ],
+  "advice": [
+   "Book thermal bath tickets in advance to avoid queues during December.",
+   "Christmas markets may close earlier on Sundays; check exact hours locally.",
+   "Dress warmly and in layers for outdoor markets and walking in December.",
+   "Reserve popular cafés like New York Café ahead to secure seating.",
+   "Szentendre day trip involves a 40-minute train each way; plan accordingly."
+  ],
+  "day_trip": {
+   "note": "Take the HÉV suburban train from Budapest to Szentendre in about 40 minutes for around €3 each way. Explore the charming town, visit the Christmas market, the Marzipan Museum, and the Open-Air Ethnographic Museum. A relaxing cultural day trip with light walking and good food options.",
+   "town": "Szentendre",
+   "stops": [
+    "Szentendre Christmas Market",
+    "Marzipan Museum",
+    "Open-Air Ethnographic Museum"
+   ],
+   "unconfirmed": [
+    "Szentendre Christmas Market"
+   ],
+   "instead_of_day": 5
+  },
+  "local_names": {
+   "Buda Castle": "Budavári Palota",
+   "Museum of Fine Arts": "Szépművészeti Múzeum",
+   "Vörösmarty square": "Vörösmarty tér",
+   "St. Stephen's Basilica": "Szent István-bazilika",
+   "Széchenyi Thermal Bath": "Széchenyi Gyógyfürdő",
+   "Dohány Street Synagogue": "Dohány utcai zsinagóga",
+   "Hungarian National Museum": "Magyar Nemzeti Múzeum"
+  },
+  "opening_hours": {
+   "Museum of Fine Arts": "Tu-Su 10:00-18:00",
+   "St. Stephen's Basilica": "Mo-Fr 09:00-17:00; Sa 09:00-13:00; Su 13:00-17:00",
+   "Széchenyi Thermal Bath": "Mo-Th 07:00-20:00; Fr 07:00-22:00; Sa,Su 08:00-20:00",
+   "Dohány Street Synagogue": "Mar-Sep Su-Th 10:00-20:00; Mar-Oct Fr 10:00-16:00; Nov-Feb Su-Th 10:00-16:00; Nov-Feb Fr 10:00-14:00; Mar-Apr Su-Th 10:00-16:00; Oct Su-Th 10:00-16:00; Jan 01-04,Mar 01-Apr 27,Oct 01-26 10:00-17:30;",
+   "Hungarian National Museum": "Tu-Su 10:00-18:00"
+  },
+  "total_cost_eur": 386
+ },
+ "days_before_edit": [
+  {
+   "day": 1,
+   "town": "Budapest",
+   "items": [
+    {
+     "name": "Transfer from Budapest Airport to hotel",
+     "note": "Taxi or airport shuttle to central hotel; luggage drop if check-in not available.",
+     "time": "09:00",
+     "venue": "hotel in Budapest city centre",
+     "cost_eur": 25,
+     "venue_from": "Budapest Airport",
+     "duration_min": 45
+    },
+    {
+     "name": "Free time to relax and settle in",
+     "note": "Take it easy after your flight before lunch.",
+     "time": "10:00",
+     "venue": "hotel neighbourhood",
+     "cost_eur": 0,
+     "venue_from": "hotel",
+     "duration_min": 120
+    },
+    {
+     "name": "Lunch",
+     "note": "Enjoy a relaxed lunch with local Hungarian cuisine nearby.",
+     "time": "12:00",
+     "venue": "hotel neighbourhood",
+     "cost_eur": 12,
+     "venue_from": "free time",
+     "duration_min": 90
+    },
+    {
+     "name": "Visit Vörösmarty Square Christmas Market (Christmas market)",
+     "note": "Explore festive stalls, try chimney cake and mulled wine.",
+     "time": "14:00",
+     "venue": "Vörösmarty square",
+     "cost_eur": 15,
+     "venue_from": "hotel neighbourhood",
+     "duration_min": 120
+    },
+    {
+     "time": "16:30",
+     "name": "Rest at the hotel",
+     "venue": "hotel in Budapest city centre",
+     "venue_from": "",
+     "duration_min": 90,
+     "cost_eur": 0,
+     "note": "Warm up and rest before dinner."
+    },
+    {
+     "name": "Dinner at a mid-range Hungarian restaurant",
+     "note": "Enjoy traditional Hungarian dishes in a cozy setting.",
+     "time": "18:30",
+     "venue": "city centre",
+     "cost_eur": 20,
+     "venue_from": "",
+     "duration_min": 90
+    }
+   ],
+   "title": "Arrival and Christmas Market Introduction"
+  },
+  {
+   "day": 2,
+   "town": "Budapest",
+   "items": [
+    {
+     "name": "Visit Hungarian National Museum",
+     "note": "Discover Hungarian history and culture.",
+     "time": "10:00",
+     "venue": "Hungarian National Museum",
+     "cost_eur": 10,
+     "venue_from": "hotel",
+     "duration_min": 90
+    },
+    {
+     "name": "Coffee break at Gerbeaud Café (cozy café)",
+     "note": "Famous historic café with great coffee and pastries.",
+     "time": "12:00",
+     "venue": "Gerbeaud Café",
+     "cost_eur": 6,
+     "venue_from": "Hungarian National Museum",
+     "duration_min": 60
+    },
+    {
+     "name": "Lunch at Central Market Hall (food market)",
+     "note": "Taste lángos and other Hungarian specialties.",
+     "time": "13:30",
+     "venue": "Central Market Hall",
+     "cost_eur": 15,
+     "venue_from": "Gerbeaud Café",
+     "duration_min": 90
+    },
+    {
+     "name": "Free time in the city centre",
+     "note": "Light walking and shopping or relaxing.",
+     "time": "15:30",
+     "venue": "city centre",
+     "cost_eur": 0,
+     "venue_from": "Central Market Hall",
+     "duration_min": 120
+    },
+    {
+     "name": "Dinner at a mid-range restaurant",
+     "note": "Enjoy a sit-down dinner with local wines.",
+     "time": "18:30",
+     "venue": "city centre",
+     "cost_eur": 20,
+     "venue_from": "",
+     "duration_min": 90
+    }
+   ],
+   "title": "Culture and Cozy Cafés"
+  }
+ ]
+}

@@ -8,8 +8,9 @@ on the tool bodies being stubs.
 
 Tools:
 - weather_tool: real, free, no API key (Open-Meteo); fails loud (typed errors) on 4xx/5xx.
-- maps_tool: real (Geoapify) — address, coordinates and OpenStreetMap opening_hours.
-  Returns open_hours=None where OSM has none, rather than inventing plausible times.
+- maps_tool: real (Geoapify) — confirms a place and its location, or says it cannot
+  (status match / no_match / error). A match carries the address, coordinates and
+  OpenStreetMap opening_hours; open_hours=None where OSM has none, rather than invented times.
 - search_tool / reviews_tool: real (Tavily) — summarised web text with source links.
   Each of these degrades to sample data flagged `fictive: true` when its key is unset,
   so a bare checkout still runs without ever passing off invented data as real.
@@ -22,7 +23,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import obs
+from . import obs, places
 
 # Egress allowlist: outbound HTTP is limited to these hosts.
 ALLOWED_HOSTS = {"geocoding-api.open-meteo.com", "api.open-meteo.com",
@@ -107,13 +108,41 @@ def _geocode(place):
     hit = _pick_hit(data.get("results") or [], qualifier)
     if not hit:
         return None
+    # The timezone puts the sunset on the local clock (dates.sunset).
     return {"lat": hit["latitude"], "lon": hit["longitude"],
-            "name": hit["name"], "country": hit.get("country", "")}
+            "name": hit["name"], "country": hit.get("country", ""),
+            "timezone": hit.get("timezone") or ""}
 
 
 def geocode_place(place):
     """Public geocode helper used by the orchestrator to validate the destination."""
-    return _geocode(place)
+    return _town(place, fallback=False)
+
+
+# Towns already located this process, so a planner checking five Budapest venues does not
+# geocode Budapest five times. Successes only: a failed lookup is retried next time.
+_TOWNS = {}
+
+
+def _town(near, fallback=True):
+    """Coordinates for the town a place is looked up in, or None.
+
+    With `fallback`, "District V, Budapest" that the geocoder cannot place is retried as its
+    last part, "Budapest".
+    """
+    key = " ".join((near or "").split()).casefold()
+    if not key:
+        return None
+    if key in _TOWNS:
+        return _TOWNS[key]
+    hit = _geocode(near)
+    if not hit and fallback and "," in near:
+        hit = _geocode(near.rsplit(",", 1)[1])
+    if hit:
+        if len(_TOWNS) >= 256:
+            _TOWNS.clear()
+        _TOWNS[key] = hit
+    return hit
 
 
 # ---- Real ----
@@ -153,73 +182,138 @@ GEOAPIFY_KEY = os.environ.get("GEOAPIFY_API_KEY", "").strip()
 TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "").strip()
 
 
-def _geoapify_lookup(query, near=None):
-    """Resolve a place through Geoapify and return whatever real detail it holds.
+# Candidates come from this far around the town; whether one is actually in the town is
+# then decided per result (see places.judge). Wide enough for a city's outskirts.
+SEARCH_RADIUS_KM = 30
+_CANDIDATES = 5     # one request either way; more candidates, more chances the right one is there
 
-    Two calls: geocode/search to find the place, then place-details for the OpenStreetMap
-    fields (opening_hours, website, phone). The second is best-effort — plenty of POIs are
-    simply not tagged with hours, and "unknown" is an honest answer where the old mock
-    invented "09:00-17:00" for everything.
+
+def _geoapify_search(text, centre=None):
+    """Geocoder candidates for `text`, restricted to SEARCH_RADIUS_KM around `centre`.
+
+    One HTTP call. The restriction is what stops "Hold Street Market" coming back as a pub
+    in New Zealand, and it found Budapest's Hunyadi market hall where the unrestricted
+    search returned only the city itself.
     """
-    text = f"{query} {near}".strip() if near else (query or "")
-    data = _http_get("https://api.geoapify.com/v1/geocode/search",
-                     {"text": text, "limit": 2, "format": "json", "apiKey": GEOAPIFY_KEY})
-    hits = data.get("results") or []
-    if not hits:
-        return []
+    params = {"text": text, "limit": _CANDIDATES, "format": "json", "apiKey": GEOAPIFY_KEY}
+    if centre:
+        lon, lat = centre["lon"], centre["lat"]
+        params["filter"] = f"circle:{lon},{lat},{SEARCH_RADIUS_KM * 1000}"
+        params["bias"] = f"proximity:{lon},{lat}"
+    data = _http_get("https://api.geoapify.com/v1/geocode/search", params)
+    return data.get("results") or []
 
-    out = []
-    for i, hit in enumerate(hits[:2]):
-        entry = {"name": hit.get("name") or hit.get("address_line1") or query,
-                 "address": hit.get("formatted", ""),
-                 "lat": hit.get("lat"), "lon": hit.get("lon"),
-                 "category": hit.get("category", ""),
-                 "open_hours": None, "website": None}
-        # Details for the BEST match only. Fetching them for every hit made one maps_tool
-        # call cost four HTTP round trips; at 6s each that is 24s, and a planner that checks
-        # hours for five venues spent two minutes on HTTP alone and hit the run deadline
-        # before it could write anything. The runner-up is context, not a place we schedule.
-        if i == 0 and hit.get("place_id"):
-            try:
-                det = _http_get("https://api.geoapify.com/v2/place-details",
-                                {"id": hit["place_id"], "features": "details",
-                                 "apiKey": GEOAPIFY_KEY})
-                for feat in (det.get("features") or []):
-                    props = feat.get("properties") or {}
-                    entry["open_hours"] = entry["open_hours"] or props.get("opening_hours")
-                    entry["website"] = entry["website"] or props.get("website")
-            except ToolError:
-                pass        # details are a bonus; the located place is still useful
-        out.append(entry)
-    return out
+
+def _place_details(place_id):
+    """(opening_hours, website) from OpenStreetMap, best effort: (None, None) on any failure.
+
+    Fetched for a confirmed match only. Fetching for every hit made one lookup cost four
+    round trips, and fetching for an unconfirmed one handed the planner a New Zealand pub's
+    hours for a Budapest market.
+    """
+    if not place_id:
+        return None, None
+    try:
+        det = _http_get("https://api.geoapify.com/v2/place-details",
+                        {"id": place_id, "features": "details", "apiKey": GEOAPIFY_KEY})
+    except ToolError:
+        return None, None
+    hours = website = None
+    for feat in (det.get("features") or []):
+        props = feat.get("properties") or {}
+        hours = hours or props.get("opening_hours")
+        website = website or props.get("website")
+    return hours, website
+
+
+_NO_MATCH_NEXT = (
+    "NOT confirmed. For a main stop, choose one: look it up again by its local-language "
+    "name; use search_tool to check it still exists and what it is now; or choose another "
+    "stop. If it is in another town (a day trip), look it up with near set to that town. "
+    "If a reliable source says it has closed or changed use, leave it out. A stop kept "
+    "without a match is shown to the traveller as not confirmed.")
+_MATCH_NOTE = (
+    "Confirms the place and where it is, nothing more: not that it is open or still "
+    "operating. open_hours is from OpenStreetMap; null means unknown, not closed.")
 
 
 def maps_tool(query=None, near=None, **_):
-    """Look up a real place: address, coordinates, and opening hours when OSM has them.
+    """Confirm a real place and its location, and say plainly when it cannot.
 
-    Falls back to clearly-labelled sample data when no GEOAPIFY_API_KEY is configured, so
-    the agent still runs in a bare checkout — but never presents invented hours as real.
+    Every answer carries a status:
+      * "match": a result that is this place, in this town (places.judge). Comes with its
+        address, coordinates, and OpenStreetMap hours and website when tagged.
+      * "no_match": the search ran and nothing it returned is this place. Says what was
+        rejected and why, and what the planner can do next. No hours or coordinates: they
+        would belong to some other place.
+      * "error": the service failed, so the place is neither confirmed nor ruled out.
+
+    `near` is the town the place is in; for a day trip, that town rather than the trip's
+    base. Falls back to clearly-labelled sample data when no GEOAPIFY_API_KEY is configured.
     """
     if not (query or "").strip():
-        return {"ok": False, "error_type": "bad_input",
+        return {"ok": False, "status": "error", "error_type": "bad_input",
                 "note": "maps_tool needs a place name in 'query', e.g. "
                         "{\"query\": \"Colosseum\", \"near\": \"Rome\"}."}
     if not GEOAPIFY_KEY:
-        return {"ok": True, "source": "sample", "fictive": True, "query": query, "near": near,
+        return {"ok": True, "status": "sample", "source": "sample", "fictive": True,
+                "query": query, "near": near,
                 "note": "No GEOAPIFY_API_KEY set — sample data, hours are NOT real.",
                 "results": [{"name": query or "point of interest", "open_hours": None,
                              "est_visit_min": 90}]}
+
+    town = (near or "").split(",")[0].strip()
+    centre = _town(near) if near else None
+    text = places.strip_town(query, [town, (centre or {}).get("name"),
+                                     (centre or {}).get("country")]) or query
+    towns = places.town_words(town, (centre or {}).get("name"))
+    if not any(places.describe(query, towns)):
+        # Observed: the planner looked up "Budapest" itself, got "no_match" with the advice
+        # meant for a missing venue, and took it to mean nothing could be confirmed. It then
+        # checked none of its stops. Said plainly, and without spending a request on it.
+        return {"ok": False, "status": "error", "error_type": "bad_input", "query": query,
+                "near": near,
+                "note": f'"{query}" is the town itself, not a place in it. maps_tool confirms '
+                        "individual places: look up each main stop (a market, museum, "
+                        "viewpoint) by its own name, with near set to its town."}
+    if near and not centre:
+        # Without coordinates the search cannot be restricted, so the town goes in the text
+        # (once) and location rests on each result's own address.
+        text = f"{text}, {near}"
     try:
-        results = _geoapify_lookup(query, near)
+        hits = _geoapify_search(text, centre)
     except ToolError as e:
-        return {"ok": False, "error_type": e.error_type, "note": e.note}
-    if not results:
-        return {"ok": True, "source": "geoapify", "query": query, "results": [],
-                "note": f'No place found for "{query}".'}
-    return {"ok": True, "source": "geoapify", "query": query, "near": near,
-            "results": results,
-            "note": "open_hours is null where OpenStreetMap has no hours recorded — "
-                    "treat that as unknown, not as closed."}
+        return {"ok": False, "status": "error", "source": "geoapify", "query": query,
+                "near": near, "error_type": e.error_type,
+                "note": f"The map service failed ({e.error_type}). This place is neither "
+                        "confirmed nor ruled out: try once more, or plan without confirming it."}
+
+    rejected = []
+    for hit in hits:
+        ok, why = places.judge(hit, query, town=town, centre=centre, towns=towns)
+        if ok:
+            hours, website = _place_details(hit.get("place_id"))
+            name = hit.get("name") or hit.get("address_line1") or query
+            return {"ok": True, "status": "match", "source": "geoapify", "query": query,
+                    "near": near, "use_as_venue": name,
+                    "place": {"name": name, "address": hit.get("formatted", ""),
+                              "street": " ".join(x for x in (hit.get("street"),
+                                                             hit.get("housenumber")) if x),
+                              "housenumber": hit.get("housenumber") or "",
+                              "lat": hit.get("lat"), "lon": hit.get("lon"),
+                              "category": hit.get("category") or "",
+                              "open_hours": hours, "website": website},
+                    "note": _MATCH_NOTE}
+        rejected.append({"name": hit.get("name") or hit.get("address_line1") or "?",
+                         "why": why})
+    where = f"within {SEARCH_RADIUS_KM} km of {town}" if centre else f'for "{text}"'
+    out = {"ok": True, "status": "no_match", "source": "geoapify", "query": query,
+           "near": near, "next": _NO_MATCH_NEXT}
+    if rejected:
+        out["rejected"] = rejected[:4]
+    else:
+        out["searched"] = f"no results {where}"
+    return out
 
 
 def search_tool(query=None, **_):
@@ -255,6 +349,60 @@ def _tavily_search(query, max_results=4, depth="basic"):
         raise ToolError("timeout", "Search timed out")
     except requests.exceptions.RequestException:
         raise ToolError("network", "Search request failed")
+
+
+def venue_status_sources(venue, town=""):
+    """Web sources on whether a place still operates, for a stop no map lookup confirmed.
+
+    Not a planner tool: the orchestrator calls it after drafting, and the reviewer reads the
+    result. Returns [{"url", "title", "content"}], or [] with no key or on any failure — no
+    sources means nothing is removed. Content is longer than search_tool's, because a
+    closure is often stated a few sentences into a page.
+    """
+    if not TAVILY_KEY or not (venue or "").strip():
+        return []
+    where = f", {town}" if town else ""
+    # Asked about the address and what occupies the building now, not "is it still open":
+    # tested live, the open/closed phrasing found only conflicting listings for Hold Street
+    # Market, while this one found that its building now houses the Light Art Museum.
+    try:
+        data = _tavily_search(f"{venue}{where}: address, and what occupies the building now "
+                              "- still operating, closed, or replaced by something else?",
+                              max_results=3)
+    except ToolError:
+        return []
+    return [{"url": x.get("url") or "", "title": x.get("title") or "",
+             "content": (x.get("content") or "")[:700]}
+            for x in (data.get("results") or [])[:3] if x.get("url")]
+
+
+# Kinds of place that operate somewhere. Buildings are left out on purpose: OpenStreetMap
+# still lists Hold utca 13 as the building "Belvárosi Piac", years after the market closed.
+_OPERATING_CATEGORIES = ("commercial,catering,entertainment,tourism,leisure,religion,"
+                         "education,healthcare,service,office,accommodation")
+
+
+def places_at(lat, lon, radius_m=40):
+    """What OpenStreetMap lists as operating at a spot: [{"name", "categories"}], or None
+    when the map could not be asked. One request. Not a planner tool: the orchestrator uses
+    it to see what occupies a venue's address now."""
+    if not GEOAPIFY_KEY or lat is None or lon is None:
+        return None
+    try:
+        data = _http_get("https://api.geoapify.com/v2/places",
+                         {"categories": _OPERATING_CATEGORIES,
+                          "filter": f"circle:{lon},{lat},{radius_m}", "limit": 15,
+                          "apiKey": GEOAPIFY_KEY})
+    except ToolError:
+        return None
+    out = []
+    for feat in data.get("features") or []:
+        props = feat.get("properties") or {}
+        if props.get("name"):
+            out.append({"name": props["name"], "categories": props.get("categories") or [],
+                        "street": props.get("street") or "",
+                        "housenumber": props.get("housenumber") or ""})
+    return out
 
 
 def reviews_tool(place=None, **_):
@@ -324,8 +472,9 @@ def flight_book_tool(**_):
 # Registry: function, description, tier (default 1), and the only input params accepted.
 TOOLS = {
     "maps_tool":    {"fn": maps_tool,    "params": ["query", "near"],
-                     "desc": "Look up a real place: address, coordinates and opening hours "
-                             "(OpenStreetMap via Geoapify). Hours may be null = unknown."},
+                     "desc": "Confirm one real place and where it is (OpenStreetMap via "
+                             "Geoapify). query = its own name; near = the town it is in. "
+                             "status: match | no_match | error."},
     "search_tool":  {"fn": search_tool,  "params": ["query"],
                      "desc": "Real web search (Tavily) for anything the other tools miss."},
     "reviews_tool": {"fn": reviews_tool, "params": ["place"],

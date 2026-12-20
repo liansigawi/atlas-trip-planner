@@ -111,6 +111,14 @@ def _as_walking(x, default="moderate"):
 
 
 # --- Profile ------------------------------------------------------------------------
+def _as_flight(value):
+    """"international", "domestic", or "" when the type of the flight home was not given.
+    "An international flight" counts; a value naming both, or neither, does not."""
+    v = _as_str(value).lower()
+    found = [k for k in ("international", "domestic") if k in v]
+    return found[0] if len(found) == 1 else ""
+
+
 def validate_profile(obj):
     """Coerce the Preference Profiler output into a typed, bounded profile dict.
 
@@ -156,6 +164,10 @@ def validate_profile(obj):
         "end_point": _as_str(o.get("end_point")).strip(),       # airport, station, hotel
         "start_time": _as_str(o.get("start_time")).strip(),     # e.g. "17/8 15:00"
         "end_time": _as_str(o.get("end_time")).strip(),         # e.g. "20/8 18:30"
+        # A flight home's type, when the traveller said or it is plain: an international one
+        # is reached 3 hours before departure, a domestic one 2. Unsaid, it is assumed
+        # international and the confirmation card says so (audit.departure_rule).
+        "end_flight": _as_flight(o.get("end_flight")),
         "lodging": _as_str(o.get("lodging")).strip(),           # named hotel, if given
         # Anything else concrete the traveller said that no typed field covers: "we have a
         # rental car", "my sister joins on day 3", "no early mornings", "celebrating an
@@ -168,6 +180,10 @@ def validate_profile(obj):
         "accessibility": bool(o.get("accessibility")),
         "priorities": [_as_str(p) for p in _as_list(o.get("priorities"))],
         "avoid": [_as_str(a) for a in _as_list(o.get("avoid"))],
+        # What the traveller wrote, as they wrote it. Set in code when planning starts, not by
+        # intake: every field above is a summary, and what a summary drops nobody later on can
+        # miss. Left out of compact_profile — the prompts that need it introduce it themselves.
+        "request": _as_str(o.get("request")).strip(),
         "assumptions": assumptions,
     }
 
@@ -185,7 +201,7 @@ def compact_profile(profile):
         out["budget_amount_eur"] = o["budget_amount_eur"]
         out["budget_basis"] = o.get("budget_basis", "per person")
     for k in ("when", "start_point", "end_point",
-              "start_time", "end_time", "lodging"):
+              "start_time", "end_time", "end_flight", "lodging"):
         if o.get(k):
             out[k] = o[k]
     for k in ("dietary", "priorities", "avoid", "details"):
@@ -392,12 +408,26 @@ def validate_draft_plan(obj):
             item["cost_eur"] = max(0, _as_int(io.get("cost_eur"), 0)) if amount is not None else 0
             if amount is None:
                 item["cost_missing"] = True
+            # A map lookup tried this place and could not confirm it. Kept with the item so
+            # the itinerary still says so after the plan is stored and reloaded.
+            if io.get("unconfirmed") is True:
+                item["unconfirmed"] = True
+            # On the map, but the map lists something else operating at its address.
+            note = clean_text(io.get("address_note"))
+            if note:
+                item["address_note"] = note
             items_out.append(item)
-        days_out.append({
+        day_out = {
             "day": _as_int(d.get("day"), i + 1),
             "title": clean_text(d.get("title")),
             "items": items_out,
-        })
+        }
+        # Where the day is spent, when the planner says: on a day trip, the other town.
+        # Stops are checked on the map around it rather than around the trip's base.
+        town = clean_text(d.get("town"))
+        if town:
+            day_out["town"] = town
+        days_out.append(day_out)
 
     if not any(day["items"] for day in days_out):
         return None
@@ -410,6 +440,58 @@ def validate_draft_plan(obj):
     unresolved = [t for t in (clean_text(x) for x in _as_list(o.get("open_issues"))) if t]
     if unresolved:
         out["open_issues"] = unresolved
+    # The critic's "good to know" travel tips, kept for the same reason: they are shown
+    # whenever the itinerary is, so they have to survive being stored and reloaded. Lost
+    # here, they vanished from the screen the first time the traveller edited a day.
+    advice = [t for t in (clean_text(x) for x in _as_list(o.get("advice"))) if t]
+    if advice:
+        out["advice"] = advice
+    # One optional day trip, suggested beside the plan and not scheduled in it.
+    trip = as_obj(o.get("day_trip"))
+    town = clean_text(trip.get("town"))
+    if town:
+        stops = [s for s in (clean_venue(x) for x in _as_list(trip.get("stops"))) if s][:4]
+        entry = {"town": town, "note": clean_text(trip.get("note")), "stops": stops}
+        swap = _as_int(trip.get("instead_of_day"), 0)
+        if any(d["day"] == swap for d in days_out):
+            entry["instead_of_day"] = swap
+        unconfirmed = [s for s in (clean_venue(x) for x in _as_list(trip.get("unconfirmed")))
+                       if s in stops]
+        if unconfirmed:
+            entry["unconfirmed"] = unconfirmed
+        out["day_trip"] = entry
+    # Opening hours a confirmed map lookup returned for the plan's stops, by venue. Kept so an
+    # edit or a "continue" re-checks a stop's day and time against them, as the first run did:
+    # without them a stop moved onto its closing day passed, and one moved off it stayed
+    # flagged.
+    hours = {}
+    for venue, spec in as_obj(o.get("opening_hours")).items():
+        venue, spec = clean_venue(venue), clean_text(spec)
+        if venue and spec:
+            hours[venue] = spec
+    if hours:
+        out["opening_hours"] = hours
+    # What the reviewer says each stop is called locally. Two stops with one name are one
+    # place (places.same_title); kept so an edit or a "continue" still knows it.
+    names = _local_names(o.get("local_names"))
+    if names:
+        out["local_names"] = names
+    # When the traveller asked for things to start ("lunch no earlier than 13:00"), and the
+    # sunset on each day when a rule names it: kept so every later edit and "continue" checks
+    # every day against them (audit.time_rule_findings).
+    rules = time_rules(o.get("time_rules"))
+    if rules:
+        out["time_rules"] = rules
+        sunsets = _sunset_times(o.get("sunset"))
+        if sunsets:
+            out["sunset"] = sunsets
+    # Requested days the itinerary has no plan for. Kept so a stored plan still says it is
+    # partial when it is shown again.
+    missing = sorted({n for n in (_as_int(x, 0) for x in _as_list(o.get("missing_days")))
+                      if n > 0})
+    if missing:
+        out["partial"] = True
+        out["missing_days"] = missing
     return out
 
 
@@ -460,6 +542,71 @@ def _tidy_advisory(text):
     return t[:1].upper() + t[1:] if t else t
 
 
+def _local_names(value):
+    """{stop: the title of its article in the local language}, cleaned."""
+    out = {}
+    for venue, title in as_obj(value).items():
+        venue, title = clean_venue(venue), clean_text(title)
+        if venue and title:
+            out[venue] = title
+    return out
+
+
+_RULE_CLOCK = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*([ap])?\.?\s*m?\.?\s*$", re.IGNORECASE)
+_RULE_SUNSET = re.compile(r"\b(?:sunset|dusk|dark|nightfall)\b", re.IGNORECASE)
+_MAX_TIME_RULES = 8
+
+
+def _rule_time(value):
+    """"13:00", "1:00 PM", "1pm" -> "13:00"; anything about sunset -> "sunset"; else ""."""
+    text = _as_str(value)
+    if _RULE_SUNSET.search(text):
+        return "sunset"
+    m = _RULE_CLOCK.match(text)
+    if not m:
+        return ""
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower()
+    if half:
+        if not 1 <= hour <= 12:
+            return ""
+        hour = hour % 12 + (12 if half == "p" else 0)
+    elif m.group(2) is None:
+        return ""                      # a bare "1" is not a time of day
+    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else ""
+
+
+def time_rules(value, keep_empty=False):
+    """The traveller's wishes about when things start, cleaned: [{"what", "not_before",
+    "not_after", "preferred", "days"}]. A rule with no limit is dropped, or kept with
+    `keep_empty` — an editor returns one to lift an earlier rule."""
+    out = []
+    for raw in _as_list(value):
+        r = as_obj(raw)
+        what = clean_text(r.get("what"))[:60].strip()
+        if not re.search(r"[^\W\d_]", what):
+            continue
+        rule = {"what": what, "not_before": _rule_time(r.get("not_before")),
+                "not_after": _rule_time(r.get("not_after")),
+                "preferred": r.get("preferred") is True
+                or _as_str(r.get("preferred")).lower() == "true"}
+        days = sorted({n for n in (_as_int(x, 0) for x in _as_list(r.get("days"))) if n > 0})
+        if days:
+            rule["days"] = days
+        if rule["not_before"] or rule["not_after"] or keep_empty:
+            out.append(rule)
+    return out[:_MAX_TIME_RULES]
+
+
+def _sunset_times(value):
+    """{"1": "15:54", ...}: the sunset on each day of the trip, as saved with its rules."""
+    out = {}
+    for day, clock in as_obj(value).items():
+        n, text = _as_int(day, 0), _as_str(clock)
+        if n > 0 and re.fullmatch(r"\d{2}:\d{2}", text):
+            out[str(n)] = text
+    return out
+
+
 def validate_verdict(obj):
     """Coerce the Reflection Layer output. An unknown or garbled verdict is treated as
     FAIL, so an unreadable critic can never green-light a bad plan.
@@ -481,10 +628,22 @@ def validate_verdict(obj):
         must_fix = [_as_str(x) for x in _as_list(o.get("issues"))]
     must_fix = [t for t in (clean_text(x) for x in must_fix) if t]
     be_aware = [t for t in (_tidy_advisory(clean_text(x)) for x in be_aware) if t]
+    # Stops the critic judged closed or changed use from the web sources it was shown. Only
+    # a claim: the orchestrator checks each quote against its source before acting on it.
+    closed = []
+    for x in _as_list(o.get("closed")):
+        c = as_obj(x)
+        entry = {k: _as_str(c.get(k)).strip() for k in ("venue", "url", "quote")}
+        if all(entry.values()):
+            # What operates there now, when the source says: a replacement, not a closure.
+            entry["now"] = _as_str(c.get("now")).strip()
+            closed.append(entry)
     return {
         "verdict": verdict,
         "must_fix": must_fix,
         "be_aware": be_aware,
         "issues": must_fix + be_aware,
         "fixes": [_as_str(x) for x in _as_list(o.get("fixes"))],
+        "closed": closed,
+        "local_names": _local_names(o.get("local_names")),
     }

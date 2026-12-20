@@ -146,7 +146,12 @@ def test_each_cutoff_moves_only_its_own_activity(patched_agent, monkeypatch):
     for n, times in _starts(after, "christmas market").items():
         assert all("16:30" <= t <= "17:30" for t in times), (n, times)
     # Each day keeps its activities: day 6's dinner, dropped by the editor, is back.
-    assert [_activities(d) for d in after["days"]] == [_activities(d) for d in before["days"]]
+    # Lunch at Karaván Street Food Court was on day 3 and day 5: the second goes elsewhere.
+    expected = [_activities(d) for d in before["days"]]
+    expected[4] = sorted(["Lunch near Hungarian National Gallery" if a.startswith("Lunch at Kara")
+                          else a for a in expected[4]])
+    assert [_activities(d) for d in after["days"]] == expected
+    assert [d["day"] for d in after["days"] for i in d["items"] if "Karaván" in i["name"]] == [3]
     assert ("19:00", "Dinner at mid-range restaurant") in \
         [(i["time"], i["name"]) for i in after["days"][5]["items"]]
     # Day 1: lunch back at 13:30, its café at 15:30, the market at 16:30 — no six hours of
@@ -314,7 +319,8 @@ def test_a_reply_cut_off_at_the_limit_keeps_its_rules_and_finished_days(patched_
     after = out["state"]["plan"]
     assert calls == ["intake", "editor"]                  # no second try to be cut off again
     assert "could not apply" not in out["response"]
-    assert _starts(after, "lunch")[6] == ["13:00"] and after["days"][6] == plan["days"][6]
+    assert _starts(after, "lunch")[6] == ["13:00"]
+    assert _starts(after, "")[7] == _starts(plan, "")[7]           # day 7 as it was
     assert all("16:30" <= t <= "17:30" for ts in _starts(after, "christmas market").values()
                for t in ts)
 
@@ -368,3 +374,28 @@ def test_nothing_is_pushed_back_more_than_ninety_minutes():
     assert [(i["time"], i["name"][:6]) for i in
             A._placed([short, cafe, dinner], short, dict(short), 16 * 60)] == [
         ("16:00", "Visit "), ("17:30", "Coffee"), ("18:30", "Dinner")]
+
+
+def test_a_market_put_at_the_cutoff_on_top_of_a_cafe_moves_on_past_it():
+    """Live (page run 12): the editor put day 2's market at 16:30, the earliest it could be,
+    over the café from 16:00 to 17:00; code took 16:30 to be near enough and left it there."""
+    free_day = {**PROFILE, "start_time": "", "end_time": "", "end_point": ""}
+
+    def day(*items):
+        return schemas.validate_draft_plan({"days": [{"day": 2, "items": list(items)}],
+                                            "time_rules": RULES})
+    before = day(_item("12:30", 75, "Lunch at a local bistro"),
+                 _item("14:00", 90, "Visit Christmas Market at Basilica Square"),
+                 _item("16:00", 60, "Cozy café visit at Café Csiga"),
+                 _item("18:00", 90, "Dinner at mid-range restaurant"))
+    edited = day(_item("13:00", 75, "Lunch at a local bistro"),
+                 _item("16:00", 60, "Cozy café visit at Café Csiga"),
+                 _item("16:30", 90, "Visit Christmas Market at Basilica Square"),
+                 _item("18:00", 90, "Dinner at mid-range restaurant"))
+    kept = A._settle_timing(before, edited, free_day)["days"][0]["items"]
+    assert [(i["time"], i["name"]) for i in kept if not A._is_free_time(i)] == [
+        ("13:00", "Lunch at a local bistro"), ("16:00", "Cozy café visit at Café Csiga"),
+        ("17:00", "Visit Christmas Market at Basilica Square"),
+        ("18:30", "Dinner at mid-range restaurant")]
+    assert not [d for d in audit.check_schedule({"days": [{"day": 2, "items": kept}]})
+                if " runs to " in d]

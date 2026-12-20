@@ -95,12 +95,14 @@ def test_a_transfer_that_leaves_far_too_early_is_moved_later():
     alone = _last_day(_item("07:30", "Transfer from hotel to Budapest Airport", 45, AIRPORT, 30))
     fitted, arrival = audit.fit_departure(_ending(alone), INTERNATIONAL)
     assert audit._hhmm(arrival) == "11:00" and _times(fitted["days"][-1]) == [("10:15", 45)]
-    # Never so late that it leaves a gap the schedule check would report (over 90 min).
+    # A long wait after breakfast becomes free time, so it still arrives three hours ahead:
+    # it used to be held to 90 minutes after breakfast instead, arriving at 10:15.
     after_breakfast = _last_day(_item("07:00", "Breakfast near hotel", 60, "District V", 12),
                                 _item("08:00", "Taxi to the airport", 45, AIRPORT, 30))
     fitted, arrival = audit.fit_departure(_ending(after_breakfast), INTERNATIONAL)
-    assert _times(fitted["days"][-1]) == [("07:00", 60), ("09:30", 45)]
-    assert audit._hhmm(arrival) == "10:15"
+    assert _times(fitted["days"][-1]) == [("07:00", 60), ("08:00", 135), ("10:15", 45)]
+    assert fitted["days"][-1]["items"][1]["name"] == "Free time"
+    assert audit._hhmm(arrival) == "11:00"
     assert not [d for d in audit.check_schedule(fitted, INTERNATIONAL) if "unaccounted" in d]
     # A day that does not end with the transfer is left alone.
     museum = _last_day(_item("08:00", "Visit Hungarian National Museum", 60,

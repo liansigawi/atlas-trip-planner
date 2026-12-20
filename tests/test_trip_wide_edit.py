@@ -110,6 +110,14 @@ def _install(patched_agent, monkeypatch, replies):
     return calls
 
 
+def _without_departure_note(days):
+    """The days with the airport transfer's note left out: it is rewritten, whenever the
+    itinerary is shown, to say the arrival the schedule gives (agent._sync_departure)."""
+    return [dict(d, items=[{k: v for k, v in i.items() if k != "note"}
+                           if "Airport" in (i.get("venue") or "") else i for i in d["items"]])
+            for d in days]
+
+
 def _times(plan, n):
     return [(i["time"], i["name"]) for i in plan["days"][n - 1]["items"]]
 
@@ -148,7 +156,7 @@ def test_the_edit_is_checked_on_every_day_and_what_already_fit_stays(patched_age
     assert _times(after, 5)[:3] == [("10:00", "Visit Dohány Street Synagogue"),
                                     ("13:00", KARAVAN),
                                     ("14:30", "Coffee break at a local café")]
-    assert after["days"][5:] == before["days"][5:]
+    assert _without_departure_note(after["days"][5:]) == _without_departure_note(before["days"][5:])
     # Nothing outstanding, and the market at 16:00 on a Monday is not called closed by the
     # church's hours (Mo-Fr 09:00-17:00): it is on the square outside.
     assert "open_issues" not in after
@@ -319,8 +327,8 @@ def test_the_saved_itinerary_gets_days_4_and_5_fixed(patched_agent, monkeypatch)
     out = patched_agent.module.run_agent(CONVERSATION, state={"profile": PROFILE, "plan": plan})
     after = out["state"]["plan"]
     assert [m for m, _ in calls] == ["intake", "editor"]
-    assert [d for d in after["days"] if d["day"] not in (4, 5)] == \
-           [d for d in plan["days"] if d["day"] not in (4, 5)]
+    assert _without_departure_note([d for d in after["days"] if d["day"] not in (4, 5)]) == \
+        _without_departure_note([d for d in plan["days"] if d["day"] not in (4, 5)])
     assert ("16:00", BASILICA) in _times(after, 4) and ("13:00", KARAVAN) in _times(after, 5)
     assert "open_issues" not in after
     assert "**Updated days 4 and 5.**" in out["response"]
@@ -337,7 +345,8 @@ def test_an_edit_with_nothing_to_change_says_so(patched_agent, monkeypatch):
     assert [m for m, _ in calls] == ["intake", "editor"]
     assert "Nothing needed to change" in out["response"]
     assert "could not apply" not in out["response"]
-    assert out["state"]["plan"]["days"] == plan["days"]
+    assert _without_departure_note(out["state"]["plan"]["days"]) == \
+        _without_departure_note(plan["days"])
 
 
 # --- "continue" however it is typed -----------------------------------------------------------

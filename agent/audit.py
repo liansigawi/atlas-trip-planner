@@ -92,8 +92,12 @@ def _hhmm(total):
 # every night of the trip becomes two defects the planner is then sent off to fix. It
 # cannot fix them, because nothing is wrong. Their duration is dropped here instead: the
 # item still anchors the end of the day, it just does not stretch it.
-_OVERNIGHT_WORDS = ("overnight", "lodging", "night at", "check out", "check-out",
-                    "sleep", "bed for the night")
+_OVERNIGHT_WORDS = ("overnight", "night at", "sleep", "bed for the night")
+# Words that mean the night only in the evening, or for most of it: "Luggage drop at lodging"
+# at 10:00 and "Breakfast at lodging" at 07:30 are things done there. Read as the night, they
+# took no time — free time was put on top of the luggage drop, and the airport transfer was
+# held to 90 minutes after a breakfast taken to end as it began, so it left 75 minutes early.
+_NIGHT_PLACE_WORDS = ("lodging", "check out", "check-out")
 
 
 def is_overnight(item):
@@ -101,9 +105,11 @@ def is_overnight(item):
     name = (item.get("name") or "").lower()
     if any(w in name for w in _OVERNIGHT_WORDS):
         return True
+    start, dur = _minutes(item.get("time")), int(item.get("duration_min") or 0)
+    if any(w in name for w in _NIGHT_PLACE_WORDS):
+        return (start is not None and start >= 18 * 60) or dur >= 360
     # Unnamed but unmistakable: six hours or more starting in the evening. Six, not four —
     # a long dinner and a bar afterwards is a real late night and must still be reported.
-    start, dur = _minutes(item.get("time")), int(item.get("duration_min") or 0)
     return start is not None and start >= 20 * 60 and dur >= 360
 
 
@@ -406,8 +412,12 @@ def _lay_back(spans, latest, floor):
 
 def _leave_later(plan, last, timed, arrive_by, profile):
     """The plan with the day's closing transfer moved later, to arrive by `arrive_by`, and
-    the new arrival; (plan, None) when the day does not end with a transfer to the end
-    point, or it cannot move later without leaving a gap the schedule check reports."""
+    the new arrival; (plan, None) when the day does not end with a transfer to the end point.
+
+    A wait of more than 90 minutes after the item before it becomes free time, so the
+    transfer still leaves on time. It used to be held to 90 minutes after that item instead:
+    live, after breakfast until 08:15, the taxi for a 14:00 flight left at 09:45 and arrived
+    at 10:30, three and a half hours early, while its note said three."""
     index, start, dur, item = timed[-1]
     end_point = (profile or {}).get("end_point") or ""
     venue = item.get("venue") or ""
@@ -417,13 +427,23 @@ def _leave_later(plan, last, timed, arrive_by, profile):
     if not to_end:
         return plan, None
     leave = arrive_by - dur
-    if len(timed) > 1:
-        _, before, before_dur, _ = timed[-2]
-        leave = min(leave, before + before_dur + _MAX_GAP_MIN)
     if leave <= start:
         return plan, None
     items = list(last.get("items", []))
     items[index] = {**item, "time": _hhmm(leave)}
+    if len(timed) > 1:
+        before_index, before, before_dur, prev = timed[-2]
+        wait = leave - (before + before_dur)
+        if wait > _MAX_GAP_MIN:
+            if "free time" in (prev.get("name") or "").lower():
+                items[before_index] = {**prev, "duration_min": before_dur + wait}
+            else:
+                items.insert(index, {
+                    "time": _hhmm(before + before_dur), "name": "Free time",
+                    "venue": prev.get("venue") or "", "venue_from": "",
+                    "duration_min": wait, "cost_eur": 0,
+                    "note": "Time to pack, check out and relax before leaving for "
+                            f"{end_point or 'the airport'}."})
     return ({**plan, "days": [{**d, "items": items} if d is last else d
                               for d in plan.get("days") or []]}, leave + dur)
 
@@ -447,8 +467,7 @@ def fit_departure(plan, profile):
 
     Too early is fixed too, when the day ends with the transfer: live, a first draft had the
     taxi for a 14:00 flight leave at 07:30, six hours early. It then leaves at the target
-    arrival minus its travel time — but no later than 90 minutes after the item before it,
-    the longest gap the schedule check allows.
+    arrival minus its travel time, and a long wait before it is free time (_leave_later).
     """
     profile = profile or {}
     end_clock = _clock_in(profile.get("end_time"))

@@ -16,20 +16,22 @@ an itinerary: times, durations, per-person costs, a map link for every place, an
 list of things worth knowing before going.
 
 Once a plan exists, the conversation continues. *"Swap the Tuesday afternoon for something
-indoors"* rebuilds that day only. *"What does day 3 cost?"* answers from the plan without
-touching it.
+indoors"* rebuilds that day only. *"No lunch before 13:00"* applies to every day of the trip
+and leaves alone whatever already complies. *"What does day 3 cost?"* answers from the plan
+without touching it.
 
 Two ideas shape the whole design:
 
 **Only pay for the work the turn actually needs.** A single intake call reads the entire
-dialogue and decides which of five paths the turn takes. A clarifying question costs one LLM
-call; a full plan costs around nine. Nothing plans until the traveller has confirmed what is
+dialogue and decides which of six paths the turn takes. A clarifying question costs one LLM
+call; a full plan costs around eight. Nothing plans until the traveller has confirmed what is
 being planned.
 
 **Never present a guess as a fact.** Anything checkable is checked in code rather than left
-to a model's judgement — arithmetic, budgets, opening hours, travel times. Anything that
-cannot be verified is either labelled or left out. The agent will say hours are unconfirmed
-rather than assert opening times it never looked up.
+to a model's judgement — arithmetic, budgets, opening hours on the day's actual date, travel
+times, whether a map result really is the place the plan names. Anything that cannot be
+verified is either labelled or left out. The agent will say hours are unconfirmed rather
+than assert opening times it never looked up.
 
 ---
 
@@ -41,24 +43,48 @@ One **Conversational Intake** call classifies every turn and routes it:
 |---|---|---|
 | **A · clarify** | required details missing | 1 call |
 | **B · confirm** | complete but unconfirmed | 1 call |
-| **C · plan** | confirmed — full pipeline | ~9 calls |
+| **C · plan** | confirmed — full pipeline | ~8 calls |
 | **D · answer** | a question about the plan | 2 calls |
-| **E · revise** | edit an existing plan | 3 calls |
-| **F · resume** | "continue" — clear defects the critic left open | 4-5 calls |
+| **E · revise** | edit an existing plan | 2 calls |
+| **F · resume** | "continue" — clear defects the critic left open | 1-4 calls |
 
 Required: destination, days, group, budget. Everything else — interests, dates, arrival and
 departure points, walking tolerance, dietary needs — is captured when mentioned and never
-demanded.
+demanded. Each place or experience the traveller asks for is listed at intake, shown back in
+the confirmation, and passed to the planner and the critic in the traveller's own words.
 
 On the planning branch:
 
 **ReAct Planner** — a Thought → Action → Observation loop over the travel tools. It looks
 things up only where the answer changes the plan, bounded by both a step count and a clock.
 
+**Dates and times** (`agent/dates.py`) — when the traveller gives dates, every day gets its
+calendar date, so weekly closing days and holiday or seasonal hours are judged against the
+actual day. "2:00 p.m." is read as 14:00, and sunset comes from the destination's own time
+zone. A morning arrival gets a luggage drop rather than an early check-in. The last day is
+laid out backward from the flight in code: at the airport 3 hours before an international
+departure, never less than 2 h 30 min. A flight home of unstated type is planned as
+international, and the confirmation says so.
+
+**Place checks** — after the draft, every main stop the planner did not look up is looked up
+on the map around its day's town. A map result counts only when it is the place that was
+asked for, in that town (`agent/places.py`): Geoapify answers every query with something,
+and a closed market once came back as a pub in New Zealand. A stop no lookup confirms is
+checked against web sources and what the map lists at its address, with one retry under its
+local name. One that a reliable source says has closed or changed use is removed — the
+critic reads the sources, and code checks its quote against them before anything is taken
+out. The rest are marked unconfirmed.
+
 **Deterministic audit** (`agent/audit.py`) — no model, no network. Checks the draft for
-overlapping items, days ending after midnight, activities scheduled outside opening hours the
-run actually retrieved, a first day starting before the traveller arrives, and a last day
-that misses the departure. It never rewrites the plan — it reports, and the critic decides.
+every requested day appearing exactly once, overlapping items, days ending after midnight,
+activities scheduled outside opening hours the run actually retrieved, a first day starting
+before the traveller arrives, a last day that misses the departure, and anything the
+traveller asked for that nothing is scheduled for. These are reports, and the critic
+decides. Only what has one right answer is settled in code before the critic sees the plan:
+a stop on a day it is closed moves to a day it is open where the known hours allow, the last
+day is fitted to the flight, and a stop repeated on a second day is replaced in its own slot. One place under two
+names, such as Basilica Square and Szent István Square, counts as a repeat; a restaurant
+stays on both days only if the traveller asked to return.
 
 Costs are checked the same way but reported separately, because they are judgements rather
 than arithmetic. Live local prices are fetched once per run and given to the planner, and a
@@ -72,13 +98,27 @@ fact and adds its own judgement: is this day too packed, does it match the state
 what should the traveller know before going. Handing it the arithmetic means it spends its
 attention on the things only judgement can settle.
 
-**Output Formatter** — writes the final Markdown. Every URL it uses is built in code from
-place names, so no link can be invented.
+**Rendering** — the itinerary the traveller sees is rendered in code from the saved plan, so
+what is shown is exactly what is stored: a gap is never presented as free time, and a day an
+edit did not touch reads word for word as before. Every URL is built in code from place
+names and the day's own town, so no link can be invented. Travel tips are saved with the
+plan and survive edits; only tips about changed activities are checked again. A model used
+to write this text; `ITINERARY_RENDERER=llm` brings it back, for comparison only.
 
 If the critic finds defects it cannot resolve, the plan is still delivered — with the
 unresolved issues stated at the top. A flawed itinerary you can see the flaws in is more
 useful than none. Those issues are recorded on the plan itself rather than only announced,
 so "continue" on the next turn re-enters the fix cycle instead of describing the plan back.
+What code can settle, such as a repeated stop, is settled first; when nothing else is
+outstanding, the plan is not rewritten. Stops a fix adds get the same map and opening-hours
+checks as the first run.
+
+On the editing branch, the **Plan Editor** patches the stored plan rather than replanning,
+so days the edit does not touch survive untouched. An edit that applies to the whole trip —
+*"lunch no earlier than 13:00"*, *"Christmas markets after sunset"* — also returns timing
+rules (earliest time, latest time, after sunset) that code checks on every day. Activities
+that already comply stay where they are, and two cutoffs in one edit each stay with their
+own activity. Anything that still breaks a rule is named, and "continue" fixes it.
 
 ### Tools
 
@@ -90,10 +130,15 @@ so "continue" on the next turn re-enters the fix cycle instead of describing the
 | `flight_search_tool`, `booking_tool` | Fictive, labelled as such |
 | `booking_confirm_tool`, `flight_book_tool` | Tier 2 — gated, never fire autonomously |
 
+Code also calls Geoapify outside the planner's tools: its Route Matrix for walking times
+between a day's stops, and its Places search for what the map lists at the address of a stop
+no lookup confirmed.
+
 Where a lookup returns nothing, the agent says so. `maps_tool` returns `open_hours: null`
 when OpenStreetMap has no hours recorded, and that is treated as *unknown*, never as closed.
-`reviews_tool` returns quoted text with source links and no star rating, because a
-manufactured number reads as verified in a way a quotation does not.
+Hours with date ranges are read as such, so a winter closure is caught. `reviews_tool`
+returns quoted text with source links and no star rating, because a manufactured number
+reads as verified in a way a quotation does not.
 
 Anything that cannot be sourced is deliberately vague rather than confidently wrong: meals
 name a neighbourhood ("dinner in Monti — Roman trattorias, options around Via dei Serpenti")
@@ -151,16 +196,57 @@ response, and the step trace for each.
 
 ---
 
+## Running locally
+
+Python 3.12. From the project folder:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate              # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+cp .env.example .env                   # Windows: copy .env.example .env
+```
+
+Then fill in `.env`:
+
+- **`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`** (required) — any OpenAI-compatible
+  chat-completions endpoint. For Azure OpenAI the base URL is
+  `https://<resource>.openai.azure.com/openai/v1`, with no `api-version` and no
+  `/deployments/` path, and `LLM_MODEL` is the deployment name. Set `LLM_REASONING` to
+  `true` or `false` when that name does not say whether it is a reasoning model (gpt-5*,
+  o-series). The older `LLMOD_*` names are still read.
+- **`GEOAPIFY_API_KEY`, `TAVILY_API_KEY`** (optional) — without them each tool returns
+  sample data labelled fictive, and the itinerary says so.
+- **`SUPABASE_URL`, `SUPABASE_SERVICE_KEY`** (optional) — needed to edit an itinerary on a
+  later message; without them every follow-up plans the trip afresh. Run `db/schema.sql`
+  once in the Supabase SQL Editor. The newer `sb_secret_…` keys and the legacy
+  `service_role` key both work. The key bypasses row-level security, so keep it server-side.
+
+```bash
+python scripts/dev_server.py           # the page and /api/* on http://127.0.0.1:3000
+pytest                                 # runs without any keys
+```
+
+`scripts/dev_server.py` serves `index.html` and runs the `api/*.py` handlers unmodified, as
+Vercel does, but without Vercel's 300-second cap. On Windows, also run `pip install tzdata`:
+Python has no time-zone database there without it, and rules such as "after sunset" go
+unchecked. The browser suite needs Playwright (`pip install playwright`, then
+`playwright install chromium`); without it, those 16 tests are skipped.
+
+---
+
 ## Built with
 
-Python 3.12 on Vercel serverless · LLMod.ai (OpenAI-compatible) · Supabase for conversation
-state · Open-Meteo, Geoapify and Tavily for live data · a plain
-HTML/JS front end with no build step.
+Python 3.12 on Vercel serverless · any OpenAI-compatible chat endpoint (LLMod.ai, Azure
+OpenAI) · Supabase for conversation state · Open-Meteo, Geoapify and Tavily for live data ·
+a plain HTML/JS front end with no build step.
 
 `agent/` holds the pipeline: `agent.py` (routing and modules), `audit.py` (deterministic
-checks), `schemas.py` (validation and coercion), `tools.py`, `llm.py`, `store.py`,
-`usage.py`. `api/` holds the four endpoints. `tests/` holds 209 tests, including a browser
-suite for the UI.
+checks), `places.py` (does a map result match the place asked for), `dates.py` (trip dates,
+clock times, sunset), `schemas.py` (validation and coercion), `tools.py`, `llm.py`,
+`store.py`, `usage.py`. `api/` holds the four endpoints, and `scripts/dev_server.py` runs
+them locally. `tests/` holds 523 tests, including a browser suite for the UI and fixtures
+recorded from real runs.
 
 ### Notes on the constraints
 
@@ -178,3 +264,4 @@ reference on revision turns, so the context stays small.
 
 Tier-2 tools — anything that would spend money — are gated in code and cannot be triggered by
 the model, whatever a prompt asks for. Outbound HTTP is restricted to an allow-list of hosts.
+
